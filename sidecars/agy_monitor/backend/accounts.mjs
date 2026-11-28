@@ -4115,6 +4115,7 @@ export function createAccountManager({
   remoteQuotaFetcher,
   allowUnsafeDirectCloudCode = false,
   isQuotaQueryEnabled = null,
+  isAntiBanEnabled = null,
   tokenRefresher,
   now = () => Date.now(),
   onBeforeHostClose,
@@ -6501,8 +6502,25 @@ export function createAccountManager({
    * - Auto-captures newly signed-in OAuth account if `pending_oauth_capture.json` is active
    * - Waits for new account quota RPC readiness, then At-Most-Once dispatches `pending_resume.json`
    */
+  async function checkAntiBanEnabled() {
+    if (typeof isAntiBanEnabled === 'function') {
+      try {
+        return Boolean(await isAntiBanEnabled());
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const prefs = await storage?.getPrefs?.();
+      return Boolean(prefs?.antiBanMode);
+    } catch {
+      return false;
+    }
+  }
+
   async function runLifecycleTick() {
     if (watcherBusy) return;
+    if (await checkAntiBanEnabled()) return;
     watcherBusy = true;
     try {
       const nowMs = now();

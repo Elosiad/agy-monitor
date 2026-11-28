@@ -219,12 +219,17 @@ export async function runPendingAsarWorker(
 
   try {
     while (Date.now() - startedAt <= maxWaitMs) {
-      if (!fsMod.existsSync(jobPath)) {
+      const curJob = readJobSafe(jobPath, fsMod);
+      if (!curJob) {
         lastResult = { status: 'cancelled' };
         break;
       }
 
-      if (watchPid > 0 && isPidAlive(watchPid)) {
+      const effectiveWatchPid =
+        Number.isInteger(curJob.watchPid) && curJob.watchPid >= 0
+          ? curJob.watchPid
+          : watchPid;
+      if (effectiveWatchPid > 0 && isPidAlive(effectiveWatchPid)) {
         await sleep(Math.max(500, pollMs));
         continue;
       }

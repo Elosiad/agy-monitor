@@ -645,6 +645,8 @@ export function createThemeStudio({
   const radiusVal = document.getElementById("themeRadiusVal");
   const fitBtns = document.querySelectorAll("[data-wp-fit]");
 
+  const themeAntiBanBanner = document.getElementById("themeAntiBanBanner");
+  const languageSectionEl = document.querySelector(".theme-language-section");
   const languageSelector = document.getElementById("languageSelector");
   const hostThemeSyncBadge = document.getElementById("hostThemeSyncBadge");
   const backdropToggleBtn = document.getElementById("backdropToggleBtn");
@@ -694,15 +696,16 @@ export function createThemeStudio({
   const colorLabelMap = new Map();
 
   const state = {
+    antiBanMode: true,
     activePaletteId: "default",
     palettes: BUILTIN_PALETTES.map((p) => ({ ...p, colors: { ...p.colors } })),
     colors: { ...BUILTIN_PALETTES[0].colors },
     syncGlobal: true,
     backdropEnabled: true,
     hudEnabled: true,
-    hudInjectionMode: "asar",
-    hudAutoReinject: true,
-    hostThemeMode: "inject",
+    hudInjectionMode: "uia",
+    hudAutoReinject: false,
+    hostThemeMode: "backdrop",
     cdpPort: 9229,
     hostBlendPct: 25,
     backdropStatus: null,
@@ -824,12 +827,19 @@ export function createThemeStudio({
             : "")
       : (typeof bd.launcherCmdPath === "string" ? bd.launcherCmdPath : "");
 
+    const antiBan = Boolean(state.antiBanMode);
+    if (themeAntiBanBanner) {
+      themeAntiBanBanner.hidden = !antiBan;
+    }
+
     hostModeBtns.forEach((btn) => {
       const mode = btn.getAttribute("data-host-mode");
       const isCurrent = mode === hostMode;
+      const lockedByAntiBan = antiBan && (mode === "inject" || mode === "cdp");
       btn.classList.toggle("is-active", isCurrent);
+      btn.classList.toggle("is-antiban-disabled", lockedByAntiBan);
       btn.setAttribute("aria-selected", String(isCurrent));
-      btn.disabled = !supported;
+      btn.disabled = !supported || lockedByAntiBan;
     });
 
     if (backdropToggleBtn) {
@@ -1045,21 +1055,35 @@ export function createThemeStudio({
       nativeHudEnableBtn.setAttribute("aria-pressed", String(hudEnabled));
     }
     if (nativeHudAutoReinjectBtn) {
-      nativeHudAutoReinjectBtn.classList.toggle("is-toggled", autoReinject);
-      nativeHudAutoReinjectBtn.setAttribute("aria-pressed", String(autoReinject));
-      nativeHudAutoReinjectBtn.disabled = hudMode === "uia";
+      nativeHudAutoReinjectBtn.classList.toggle("is-toggled", autoReinject && !antiBan);
+      nativeHudAutoReinjectBtn.classList.toggle("is-antiban-disabled", antiBan);
+      nativeHudAutoReinjectBtn.setAttribute("aria-pressed", String(autoReinject && !antiBan));
+      nativeHudAutoReinjectBtn.disabled = hudMode === "uia" || antiBan;
     }
     nativeHudModeBtns.forEach((btn) => {
       const m = btn.getAttribute("data-hud-mode");
       const isCur = m === hudMode;
+      const lockedByAntiBan = antiBan && (m === "asar" || m === "cdp");
       btn.classList.toggle("is-active", isCur);
+      btn.classList.toggle("is-antiban-disabled", lockedByAntiBan);
       btn.setAttribute("aria-selected", String(isCur));
+      btn.disabled = !supported || lockedByAntiBan;
     });
     if (nativeHudInstallBtn) {
-      nativeHudInstallBtn.disabled = !supported || hudMode === "uia";
+      nativeHudInstallBtn.disabled = !supported || hudMode === "uia" || antiBan;
+      nativeHudInstallBtn.classList.toggle("is-antiban-disabled", antiBan);
     }
     if (nativeHudRestoreBtn) {
       nativeHudRestoreBtn.disabled = !supported || (!asarInstalled && !nh.bakExists && !cdpHudLive);
+    }
+    if (languageSectionEl) {
+      languageSectionEl.classList.toggle("is-antiban-locked", antiBan);
+    }
+    if (languageSelector) {
+      languageSelector.querySelectorAll("[data-lang]").forEach((btn) => {
+        btn.disabled = antiBan;
+        btn.classList.toggle("is-antiban-disabled", antiBan);
+      });
     }
 
     if (nativeHudStatusBadge) {
@@ -2151,6 +2175,7 @@ export function createThemeStudio({
     const onModeClick = async () => {
       const rawMode = btn.getAttribute("data-host-mode");
       const nextMode = rawMode === "cdp" || rawMode === "backdrop" ? rawMode : "inject";
+      if (state.antiBanMode && (nextMode === "inject" || nextMode === "cdp")) return;
       if (nextMode === state.hostThemeMode) return;
       mutationSeq += 1;
       const prevMode = state.hostThemeMode;
@@ -2271,6 +2296,7 @@ export function createThemeStudio({
   nativeHudModeBtns.forEach((btn) => {
     const onHudModeClick = () => {
       const nextMode = btn.getAttribute("data-hud-mode");
+      if (state.antiBanMode && (nextMode === "asar" || nextMode === "cdp")) return;
       if (!nextMode || nextMode === state.hudInjectionMode) return;
       mutationSeq += 1;
       state.hudInjectionMode = nextMode;
@@ -2286,6 +2312,7 @@ export function createThemeStudio({
 
   if (nativeHudAutoReinjectBtn) {
     const onAutoReinject = () => {
+      if (state.antiBanMode) return;
       mutationSeq += 1;
       state.hudAutoReinject = !(state.hudAutoReinject !== false);
       renderBackdropCompanion();
@@ -2300,6 +2327,7 @@ export function createThemeStudio({
 
   if (nativeHudInstallBtn) {
     const onInstallClick = async () => {
+      if (state.antiBanMode) return;
       nativeHudInstallBtn.disabled = true;
       try {
         const res = await postJson(apiFetch, "/api/hud/native/action", {
@@ -2408,6 +2436,7 @@ export function createThemeStudio({
   if (languageSelector) {
     languageSelector.querySelectorAll("[data-lang]").forEach((btn) => {
       const onLangClick = async () => {
+        if (state.antiBanMode) return;
         const nextLang = btn.getAttribute("data-lang");
         if (!nextLang || nextLang === currentLang) return;
         const prevLang = currentLang;
@@ -2461,6 +2490,14 @@ export function createThemeStudio({
   return {
     update(prefs) {
       if (destroyed) return;
+      if (prefs?.antiBanPolicy && typeof prefs.antiBanPolicy.blockHostInject === "boolean") {
+        state.antiBanMode = prefs.antiBanPolicy.blockHostInject;
+      } else if (typeof prefs?.antiBanLevel === "string") {
+        const lvl = prefs.antiBanLevel.trim().toLowerCase();
+        state.antiBanMode = lvl === "medium" || lvl === "strict";
+      } else if (typeof prefs?.antiBanMode === "boolean") {
+        state.antiBanMode = prefs.antiBanMode;
+      }
       if (prefs?.language) {
         syncLanguageButtons(prefs.language);
       }
@@ -2475,6 +2512,10 @@ export function createThemeStudio({
         renderWallpaperThumbs();
         applyTheme();
       }
+      renderBackdropCompanion();
+    },
+    setAntiBanMode(enabled) {
+      state.antiBanMode = Boolean(enabled);
       renderBackdropCompanion();
     },
     refreshBackdropStatus,
@@ -2497,6 +2538,7 @@ export function createThemeStudio({
       syncSlidersAndFitUi();
       renderWallpaperThumbs();
       applyTheme();
+      renderBackdropCompanion();
     },
     setLanguage(lang) {
       syncLanguageButtons(lang);

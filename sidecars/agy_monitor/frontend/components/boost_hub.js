@@ -31,9 +31,40 @@ export const BOOST_ITEMS = Object.freeze([
     intro:
       "启用后为 AI 提供多语言符号大纲与按行切片工具。读大文件前先扫描函数、类与配置行号目录，再只读目标片段，不整文件硬塞，省额度又保缓存命中。",
   }),
+  Object.freeze({
+    key: "ttftBoost",
+    title: "首字优化",
+    shortDesc: "读图先压 WebP 缩尺寸，减少首字卡顿",
+    intro:
+      "启用后为 AI 提供轻量读图工具：读本地大图前自动压成 WebP 并缩至 1280px 以内，大幅减少每轮重复上传耗时；看图结束后引导清理历史图片，显著加快 Gemini 首字速度。",
+    imageAssetId: "ttft-benchmark",
+    imageAlt: "首字优化实测对比：4 张 2560×1600 截图带图 3 轮平均 TTFT 从 9.76s 降至 5.65s（-42.1%）",
+    imageCaption: "实测对比（同模型 4 张 2560×1600 截图）：带图平均首字 9.76s → 5.65s（-42.1%），点击可放大",
+  }),
+  Object.freeze({
+    key: "auditSaver",
+    title: "防审省额度",
+    shortDesc: "顺应白名单减少误审，监测隐性消耗",
+    intro:
+      "启用后引导 AI 顺应官方白名单：常规读文件直走原生工具、少拼复杂管道命令、避开高敏规则误报，并提供 4× 自定义代理自检与后台三级审查消耗监测，减少静默扣额。",
+    hasLiveAudit: true,
+  }),
 ]);
 
 const BOOST_ITEM_BY_KEY = new Map(BOOST_ITEMS.map((item) => [item.key, item]));
+
+function getBoostAssetUrl(assetId) {
+  const params = new URLSearchParams({
+    kind: "boost",
+    id: String(assetId),
+  });
+  const basePath =
+    typeof window !== "undefined" && typeof window.location?.pathname === "string"
+      ? window.location.pathname.replace(/[^/]*$/, "")
+      : "/";
+  const prefix = basePath && basePath !== "/" ? basePath.replace(/\/+$/, "") : "";
+  return `${prefix}/api/asset?${params.toString()}`;
+}
 
 export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
   const panelEl = document.getElementById("panelBoost");
@@ -43,10 +74,23 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
   const hoverCardEl = document.getElementById("boostHoverCard");
   const hoverTitleEl = document.getElementById("boostHoverTitle");
   const hoverTextEl = document.getElementById("boostHoverText");
+  const hoverMediaEl = document.getElementById("boostHoverMedia");
+  const hoverImgEl = document.getElementById("boostHoverImg");
   const modalEl = document.getElementById("boostDetailModal");
   const modalTitleEl = document.getElementById("boostDetailTitle");
   const modalStatusEl = document.getElementById("boostDetailStatus");
   const modalTextEl = document.getElementById("boostDetailText");
+  const modalMediaEl = document.getElementById("boostDetailMedia");
+  const modalImgEl = document.getElementById("boostDetailImg");
+  const modalCaptionEl = document.getElementById("boostDetailCaption");
+  const auditPanelEl = document.getElementById("boostDetailAudit");
+  const auditBadgeEl = document.getElementById("boostDetailAuditBadge");
+  const auditRefreshBtn = document.getElementById("boostDetailAuditRefreshBtn");
+  const audit4xValEl = document.getElementById("boostAudit4xVal");
+  const auditS1ValEl = document.getElementById("boostAuditS1Val");
+  const auditS2ValEl = document.getElementById("boostAuditS2Val");
+  const auditS3ValEl = document.getElementById("boostAuditS3Val");
+  const auditSummaryEl = document.getElementById("boostAuditSummary");
   const modalToggleBtn = document.getElementById("boostDetailToggleBtn");
   const modalCloseBtn = document.getElementById("boostDetailCloseBtn");
 
@@ -55,6 +99,8 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
       batchOps: false,
       compactOutput: false,
       outlineFirst: false,
+      ttftBoost: false,
+      auditSaver: false,
     },
     busy: false,
     hoveredKey: "",
@@ -62,6 +108,7 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
   };
 
   let hoverHideTimer = null;
+  let auditReqSeq = 0;
   let destroyed = false;
   const cleanups = [];
 
@@ -119,12 +166,102 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
     }
   }
 
+  function formatAuditChars(chars) {
+    const n = Number(chars) || 0;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M 字符`;
+    if (n >= 1000) return `${Math.round(n / 1000)}K 字符`;
+    return `${n} 字符`;
+  }
+
+  function renderAuditData(data) {
+    if (!auditPanelEl || !data || typeof data !== "object") return;
+    const lvl = data.level === "danger" ? "danger" : data.level === "warn" ? "warn" : "ok";
+    if (auditBadgeEl) {
+      auditBadgeEl.textContent = lvl === "danger" ? "高风险" : lvl === "warn" ? "有隐性消耗" : "状态良好";
+      auditBadgeEl.className = `other-status-pill ${lvl === "danger" ? "is-off" : lvl === "warn" ? "is-warn" : "is-on"}`;
+    }
+    if (audit4xValEl) {
+      const ca = data.customAgents || {};
+      audit4xValEl.textContent = ca.risk4x
+        ? `检出 ${ca.hits?.length || 1} 处 (4×)`
+        : `安全 1× (${ca.installedPlugins || 0} 插件)`;
+    }
+    if (auditS1ValEl) {
+      const s1 = data.stage1 || {};
+      auditS1ValEl.textContent = s1.total > 0 ? `${s1.allowed}/${s1.total} (${s1.allowPct}%)` : "暂无记录";
+    }
+    if (auditS2ValEl) {
+      const s2 = data.stage2 || {};
+      auditS2ValEl.textContent = `${s2.calls || 0} 次 · ${s2.rateLimited429 || 0} 次 429`;
+    }
+    if (auditS3ValEl) {
+      const s3 = data.stage3 || {};
+      auditS3ValEl.textContent =
+        (s3.calls || 0) > 0
+          ? `${s3.calls} 次 (${formatAuditChars(s3.totalChars)})`
+          : "0 次 (0 消耗)";
+    }
+    if (auditSummaryEl) {
+      auditSummaryEl.textContent = data.summary || "只读监测完成";
+    }
+  }
+
+  async function loadAuditStatus() {
+    if (!auditPanelEl || typeof apiFetch !== "function" || destroyed) return;
+    const seq = ++auditReqSeq;
+    if (auditRefreshBtn) auditRefreshBtn.disabled = true;
+    if (auditBadgeEl) {
+      auditBadgeEl.textContent = "检测中";
+      auditBadgeEl.className = "other-status-pill is-muted";
+    }
+    try {
+      const res = await apiFetch("/api/boost/audit-status", { method: "GET" });
+      const data = await res?.json?.().catch(() => null);
+      if (destroyed || seq !== auditReqSeq || state.modalKey !== "auditSaver") return;
+      if (res?.ok && data?.ok) {
+        renderAuditData(data);
+      } else if (auditSummaryEl) {
+        auditSummaryEl.textContent = data?.error || "暂无法读取本机审查日志";
+      }
+    } catch {
+      if (destroyed || seq !== auditReqSeq || state.modalKey !== "auditSaver") return;
+      if (auditSummaryEl) auditSummaryEl.textContent = "暂无法读取本机审查日志";
+    } finally {
+      if (auditRefreshBtn && seq === auditReqSeq) auditRefreshBtn.disabled = false;
+    }
+  }
+
   function renderModalContent(key) {
     const item = BOOST_ITEM_BY_KEY.get(key);
     if (!item) return;
     const on = Boolean(state.boost[key]);
     if (modalTitleEl) modalTitleEl.textContent = item.title;
     if (modalTextEl) modalTextEl.textContent = item.intro;
+    if (modalMediaEl && modalImgEl) {
+      if (item.imageAssetId) {
+        modalImgEl.src = getBoostAssetUrl(item.imageAssetId);
+        modalImgEl.alt = item.imageAlt || item.title;
+        modalImgEl.classList?.toggle("is-zoomed", false);
+        if (modalCaptionEl) {
+          modalCaptionEl.textContent = item.imageCaption || "";
+          modalCaptionEl.hidden = !item.imageCaption;
+        }
+        modalMediaEl.hidden = false;
+      } else {
+        modalMediaEl.hidden = true;
+        modalImgEl.removeAttribute?.("src");
+        modalImgEl.src = "";
+        modalImgEl.alt = "";
+        modalImgEl.classList?.toggle("is-zoomed", false);
+        if (modalCaptionEl) {
+          modalCaptionEl.textContent = "";
+          modalCaptionEl.hidden = true;
+        }
+      }
+    }
+    if (auditPanelEl) {
+      auditPanelEl.hidden = !item.hasLiveAudit;
+    }
     if (modalStatusEl) {
       modalStatusEl.textContent = on ? "已启用" : "已关闭";
       modalStatusEl.className = `other-status-pill ${on ? "is-on" : "is-muted"}`;
@@ -189,6 +326,18 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
     state.hoveredKey = key;
     if (hoverTitleEl) hoverTitleEl.textContent = item.title;
     if (hoverTextEl) hoverTextEl.textContent = item.intro;
+    if (hoverMediaEl && hoverImgEl) {
+      if (item.imageAssetId) {
+        hoverImgEl.src = getBoostAssetUrl(item.imageAssetId);
+        hoverImgEl.alt = item.imageAlt || item.title;
+        hoverMediaEl.hidden = false;
+      } else {
+        hoverMediaEl.hidden = true;
+        hoverImgEl.removeAttribute?.("src");
+        hoverImgEl.src = "";
+        hoverImgEl.alt = "";
+      }
+    }
     hoverCardEl.hidden = false;
     positionHoverCard(anchorEl);
   }
@@ -200,6 +349,9 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
     state.modalKey = key;
     renderModalContent(key);
     modalEl.hidden = false;
+    if (item.hasLiveAudit) {
+      void loadAuditStatus();
+    }
   }
 
   function closeFullscreenModal() {
@@ -215,6 +367,8 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
         batchOps: payload.all,
         compactOutput: payload.all,
         outlineFirst: payload.all,
+        ttftBoost: payload.all,
+        auditSaver: payload.all,
       };
     } else {
       state.boost = { ...state.boost, ...payload };
@@ -230,6 +384,8 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
           batchOps: res.boost.batchOps === true,
           compactOutput: res.boost.compactOutput === true,
           outlineFirst: res.boost.outlineFirst === true,
+          ttftBoost: res.boost.ttftBoost === true,
+          auditSaver: res.boost.auditSaver === true,
         };
       }
       onBoostChange?.(state.boost, res);
@@ -245,7 +401,8 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
   }
 
   if (enableAllBtn) {
-    const onEnableAll = () => void applyBoostPatch({ all: true }, "已启用全部 3 项增强功能");
+    const onEnableAll = () =>
+      void applyBoostPatch({ all: true }, `已启用全部 ${BOOST_ITEMS.length} 项增强功能`);
     enableAllBtn.addEventListener("click", onEnableAll);
     cleanups.push(() => enableAllBtn.removeEventListener("click", onEnableAll));
   }
@@ -316,6 +473,23 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
     });
   }
 
+  if (modalImgEl) {
+    const onImgToggleZoom = () => {
+      const nextZoomed = !modalImgEl.classList?.contains("is-zoomed");
+      modalImgEl.classList?.toggle("is-zoomed", nextZoomed);
+    };
+    modalImgEl.addEventListener("click", onImgToggleZoom);
+    cleanups.push(() => modalImgEl.removeEventListener("click", onImgToggleZoom));
+  }
+
+  if (auditRefreshBtn) {
+    const onAuditRefresh = () => {
+      void loadAuditStatus();
+    };
+    auditRefreshBtn.addEventListener("click", onAuditRefresh);
+    cleanups.push(() => auditRefreshBtn.removeEventListener("click", onAuditRefresh));
+  }
+
   if (modalCloseBtn) {
     const onClose = () => closeFullscreenModal();
     modalCloseBtn.addEventListener("click", onClose);
@@ -365,6 +539,8 @@ export function createBoostHub({ apiFetch, onBoostChange, onToast } = {}) {
         batchOps: b.batchOps === true,
         compactOutput: b.compactOutput === true,
         outlineFirst: b.outlineFirst === true,
+        ttftBoost: b.ttftBoost === true,
+        auditSaver: b.auditSaver === true,
       };
       render();
     },

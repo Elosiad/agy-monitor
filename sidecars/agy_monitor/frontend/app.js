@@ -172,6 +172,16 @@ export function mountMonitorApp() {
     etag: "",
     quotaQueryEnabled: true,
     liteMode: false,
+    antiBanLevel: "medium",
+    antiBanMode: true,
+    antiBanPolicy: {
+      level: "medium",
+      enabled: true,
+      blockAccounts: true,
+      blockHostInject: true,
+      blockProxy: true,
+      blockActiveQuotaRpc: false,
+    },
     preferences: null,
     snapshot: null,
     configuredRulesTokens: 0,
@@ -302,6 +312,88 @@ export function mountMonitorApp() {
     components.otherHub?.setLiteMode?.(enabled);
   }
 
+  function resolveAntiBanPolicyLocal(source, legacyEnabled = undefined) {
+    if (source && typeof source === "object") {
+      if (source.antiBanPolicy && typeof source.antiBanPolicy.level === "string") {
+        return source.antiBanPolicy;
+      }
+      return resolveAntiBanPolicyLocal(
+        source.antiBanLevel,
+        typeof source.antiBanMode === "boolean" ? source.antiBanMode : undefined,
+      );
+    }
+    let lvl = "medium";
+    if (typeof source === "string") {
+      const clean = source.trim().toLowerCase();
+      if (clean === "off" || clean === "high" || clean === "medium" || clean === "strict") {
+        lvl = clean;
+      }
+    } else if (typeof source === "boolean") {
+      lvl = source ? "strict" : "off";
+    } else if (typeof legacyEnabled === "boolean") {
+      lvl = legacyEnabled ? "strict" : "off";
+    }
+    return {
+      level: lvl,
+      enabled: lvl !== "off",
+      blockAccounts: lvl === "high" || lvl === "medium" || lvl === "strict",
+      blockHostInject: lvl === "medium" || lvl === "strict",
+      blockProxy: lvl === "medium" || lvl === "strict",
+      blockActiveQuotaRpc: lvl === "strict",
+    };
+  }
+
+  function applyAntiBanMode(nextLevelOrEnabled, payload = null) {
+    const policy =
+      payload?.antiBanPolicy && typeof payload.antiBanPolicy.level === "string"
+        ? payload.antiBanPolicy
+        : resolveAntiBanPolicyLocal(nextLevelOrEnabled);
+    state.antiBanLevel = policy.level;
+    state.antiBanMode = policy.enabled;
+    state.antiBanPolicy = policy;
+    if (state.preferences && typeof state.preferences === "object") {
+      state.preferences.antiBanLevel = policy.level;
+      state.preferences.antiBanMode = policy.enabled;
+      state.preferences.antiBanPolicy = policy;
+      if (payload?.proxy && typeof payload.proxy === "object") {
+        state.preferences.proxy = payload.proxy;
+      }
+      if (typeof payload?.quotaQueryEnabled === "boolean") {
+        state.preferences.quotaQueryEnabled = payload.quotaQueryEnabled;
+      }
+      if (payload?.language === "zh-CN" || payload?.language === "en") {
+        state.preferences.language = payload.language;
+      }
+      if (payload?.themeState && typeof payload.themeState === "object") {
+        state.preferences.themeState = payload.themeState;
+      }
+    }
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.toggle("is-antiban-mode", policy.enabled);
+      document.body.classList.toggle("is-antiban-accounts-locked", policy.blockAccounts);
+    }
+    components.otherHub?.setAntiBanLevel?.(policy.level);
+    components.themeStudio?.setAntiBanMode?.(policy.blockHostInject);
+    components.accountsHub?.setAntiBanMode?.(policy.blockAccounts);
+    if (payload?.themeState) {
+      components.themeStudio?.applyThemeState?.(payload.themeState);
+    }
+    if (payload?.language === "zh-CN" || payload?.language === "en") {
+      components.themeStudio?.setLanguage?.(payload.language);
+    }
+    components.themeStudio?.refreshBackdropStatus?.();
+    if (typeof payload?.quotaQueryEnabled === "boolean" && payload.quotaQueryEnabled !== state.quotaQueryEnabled) {
+      void applyQuotaQueryEnabled(payload.quotaQueryEnabled, payload.quotaCompliance || null, {
+        fetchIfEnabled: payload.quotaQueryEnabled,
+      });
+    } else if (state.quotaQueryEnabled) {
+      components.quotaCards?.refresh?.({ force: true });
+    }
+    if (state.preferences) {
+      mountedExtensions.forEach((ext) => ext?.onPreferences?.(state.preferences));
+    }
+  }
+
   async function refreshPreferences() {
     try {
       const prefs = await fetchJson("/api/preferences");
@@ -309,19 +401,27 @@ export function mountMonitorApp() {
       state.preferences = prefs;
       const qEnabled = prefs.quotaQueryEnabled !== false;
       const liteEnabled = Boolean(prefs.liteMode);
+      const abPolicy = resolveAntiBanPolicyLocal(prefs);
       state.quotaQueryEnabled = qEnabled;
       state.liteMode = liteEnabled;
+      state.antiBanLevel = abPolicy.level;
+      state.antiBanMode = abPolicy.enabled;
+      state.antiBanPolicy = abPolicy;
       if (typeof document !== "undefined" && document.body) {
         document.body.classList.toggle("is-quota-disabled", !qEnabled);
         document.body.classList.toggle("lite-mode", liteEnabled);
+        document.body.classList.toggle("is-antiban-mode", abPolicy.enabled);
+        document.body.classList.toggle("is-antiban-accounts-locked", abPolicy.blockAccounts);
       }
       state.configuredRulesTokens = resolveConfiguredRulesTokens(prefs);
       components.contextPie?.setConfiguredRulesTokens?.(state.configuredRulesTokens);
       // AGY Console UI stays fixed in zh-CN; language setting exclusively controls Antigravity host UI via CDP.
       components.themeStudio?.update(prefs);
+      components.themeStudio?.setAntiBanMode?.(abPolicy.blockHostInject);
       components.modelAndPrompt?.update(prefs);
       components.boostHub?.updateFromPreferences?.(prefs);
       components.otherHub?.updateFromPreferences?.(prefs);
+      components.accountsHub?.setAntiBanMode?.(abPolicy.blockAccounts);
       components.accountsHub?.setQuotaEnabled?.(qEnabled);
       components.quotaCards?.setEnabled?.(qEnabled, { fetchNow: false });
       mountedExtensions.forEach((ext) => ext?.onPreferences?.(prefs));
@@ -566,6 +666,7 @@ export function mountMonitorApp() {
   components.accountsHub = createAccountsHub({
     apiFetch,
     onToast: showToast,
+    initialAntiBanMode: true,
   });
 
   components.boostHub = createBoostHub({
@@ -587,6 +688,9 @@ export function mountMonitorApp() {
     },
     onLiteModeChange: (nextLiteMode) => {
       applyLiteMode(nextLiteMode);
+    },
+    onAntiBanModeChange: (nextAntiBan, res) => {
+      applyAntiBanMode(nextAntiBan, res);
     },
     onToast: showToast,
   });
@@ -818,7 +922,9 @@ export function mountMonitorApp() {
         components.quotaCards?.refresh?.({ force: true });
       }
       components.masteryHub?.refresh?.();
-      components.accountsHub?.refresh?.({ silent: true });
+      if (!state.antiBanPolicy?.blockAccounts) {
+        components.accountsHub?.refresh?.({ silent: true });
+      }
       components.memoryModal?.refresh?.({ force: true });
     };
     manualRefreshBtn.addEventListener("click", onManualRefresh);
@@ -1098,7 +1204,9 @@ export function mountMonitorApp() {
       updateCheckTimer = setTimeout(() => {
         if (!destroyed) {
           void checkPluginUpdate({ force: false, notify: false });
-          void components.accountsHub?.refresh?.({ silent: true });
+          if (!state.antiBanPolicy?.blockAccounts) {
+            void components.accountsHub?.refresh?.({ silent: true });
+          }
         }
       }, 1200);
     }

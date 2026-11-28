@@ -392,6 +392,16 @@ export function createQuotaCards({ apiFetch, t, onQuotaUpdate, initialEnabled = 
           groups: data.groups,
         };
         onQuotaUpdate?.(data);
+      } else if (data && data.passiveOnly) {
+        state = {
+          phase: "unavailable",
+          stale: false,
+          source: typeof data.source === "string" ? data.source : "anti_ban_passive",
+          error: String(data.error || ""),
+          fetchedAtMs: Date.now(),
+          groups: [],
+        };
+        onQuotaUpdate?.(null);
       } else if (state.phase === "ready" && state.groups.length > 0) {
         state = {
           ...state,

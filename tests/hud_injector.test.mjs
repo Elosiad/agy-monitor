@@ -170,7 +170,7 @@ test('hud_injector: ASAR repack, install, upgrade auto-reinject, and stock resto
   }
 });
 
-test('hud_injector: embedded scripts are valid JS, support Scheme 3 persistent wallpaper, and default to asar+inject', async () => {
+test('hud_injector: embedded scripts are valid JS, support Scheme 3 persistent wallpaper, and default to safe uia+backdrop', async () => {
   const rendererSrc = buildNativeHudRendererScript();
   const wallpaperSrc = buildNativeWallpaperEngineScript();
   const mainSrc = buildMainHookScript();
@@ -272,12 +272,12 @@ test('hud_injector: embedded scripts are valid JS, support Scheme 3 persistent w
     const storage = createStorage(paths);
     const themes = await storage.getThemes();
     assert.equal(themes.hudEnabled, true);
-    assert.equal(themes.hudInjectionMode, 'asar');
-    assert.equal(themes.hudAutoReinject, true);
-    assert.equal(themes.hostThemeMode, 'inject');
+    assert.equal(themes.hudInjectionMode, 'uia');
+    assert.equal(themes.hudAutoReinject, false);
+    assert.equal(themes.hostThemeMode, 'backdrop');
 
     // Stage live wallpaper CSS for Scheme 3 (inject) and verify clear on backdrop/disabled
-    const stagedOn = await stageLiveWallpaperCss(paths, themes);
+    const stagedOn = await stageLiveWallpaperCss(paths, { ...themes, hostThemeMode: 'inject' });
     assert.equal(stagedOn.staged, true);
     assert.equal(stagedOn.hasCss, true);
     assert.equal(fs.existsSync(paths.nativeWallpaperCssFile), true);
@@ -312,6 +312,10 @@ test('hud_injector: embedded scripts are valid JS, support Scheme 3 persistent w
       hudPublisher: { refreshFromDb: async () => {} },
     });
 
+    // Unlock medium anti-ban default before testing ASAR injection routes
+    const unlockRes = await routes.get('POST /api/preferences/anti-ban')({ level: 'off' });
+    assert.equal(unlockRes.ok, true);
+
     // Scheme 3 backdrop action installs app.asar hook and stages live CSS
     const backdropActionHandler = routes.get('POST /api/theme/backdrop/action');
     assert.equal(typeof backdropActionHandler, 'function');
@@ -323,6 +327,8 @@ test('hud_injector: embedded scripts are valid JS, support Scheme 3 persistent w
 
     const installHandler = routes.get('POST /api/hud/native/action');
     assert.equal(typeof installHandler, 'function');
+    const installRes = await installHandler({ action: 'install' });
+    assert.equal(installRes.ok, true);
     const statusHandler = routes.get('GET /api/hud/native/status');
     const statusRes = await statusHandler();
     assert.equal(statusRes.ok, true);

@@ -46,7 +46,39 @@ async function copyTextSafe(text) {
   }
 }
 
-export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeChange, onToast } = {}) {
+function normalizeAntiBanLevelLocal(raw, legacyEnabled = undefined) {
+  if (typeof raw === "string") {
+    const clean = raw.trim().toLowerCase();
+    if (clean === "off" || clean === "high" || clean === "medium" || clean === "strict") {
+      return clean;
+    }
+  }
+  if (typeof legacyEnabled === "boolean") {
+    return legacyEnabled ? "strict" : "off";
+  }
+  return "medium";
+}
+
+function buildAntiBanPolicyLocal(level) {
+  const lvl = normalizeAntiBanLevelLocal(level);
+  return {
+    level: lvl,
+    enabled: lvl !== "off",
+    blockAccounts: lvl === "high" || lvl === "medium" || lvl === "strict",
+    blockHostInject: lvl === "medium" || lvl === "strict",
+    blockProxy: lvl === "medium" || lvl === "strict",
+    blockActiveQuotaRpc: lvl === "strict",
+  };
+}
+
+export function createOtherHub({
+  apiFetch,
+  t,
+  onQuotaEnabledChange,
+  onLiteModeChange,
+  onAntiBanModeChange,
+  onToast,
+} = {}) {
   const proxyCardEl = document.getElementById("otherProxyCard");
   const proxyToggleInput = document.getElementById("otherProxyToggle");
   const proxyBadgeEl = document.getElementById("otherProxyBadge");
@@ -56,6 +88,13 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
   const proxyTestBtn = document.getElementById("otherProxyTestBtn");
   const proxyHttp1Input = document.getElementById("otherProxyHttp1Toggle");
   const proxyHintEl = document.getElementById("otherProxyHint");
+
+  const antiBanCardEl = document.getElementById("otherAntiBanCard");
+  const antiBanToggleInput = document.getElementById("otherAntiBanToggle");
+  const antiBanBadgeEl = document.getElementById("otherAntiBanBadge");
+  const antiBanLevelGroup = document.getElementById("otherAntiBanLevelGroup");
+  const antiBanNoteEl = document.getElementById("otherAntiBanNote");
+  const antiBanTagEls = antiBanCardEl ? Array.from(antiBanCardEl.querySelectorAll("[data-antiban-tag]")) : [];
 
   const toggleInput = document.getElementById("otherQuotaToggle");
   const statusBadgeEl = document.getElementById("otherQuotaStatusBadge");
@@ -77,6 +116,8 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
   let busyProxy = false;
   let busyProxyTest = false;
   let proxyUrlDirty = false;
+  let busyAntiBan = false;
+  let lastNonOffAntiBanLevel = "medium";
   let busyToggle = false;
   let busyLite = false;
   let busySl = false;
@@ -84,8 +125,10 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
   const cleanups = [];
 
   const state = {
+    antiBanLevel: "medium",
+    antiBanMode: true,
     proxy: {
-      enabled: true,
+      enabled: false,
       mode: "auto",
       url: "",
       bypass: "localhost,127.0.0.1,::1",
@@ -127,16 +170,19 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
   function renderProxy() {
     const proxy = state.proxy || {};
     const ps = state.proxyStatus || {};
-    const enabled = proxy.enabled !== false;
+    const abPolicy = buildAntiBanPolicyLocal(state.antiBanLevel);
+    const antiBanLocked = abPolicy.blockProxy;
+    const enabled = !antiBanLocked && proxy.enabled !== false;
 
     if (proxyToggleInput) {
       proxyToggleInput.checked = enabled;
-      proxyToggleInput.disabled = busyProxy;
+      proxyToggleInput.disabled = busyProxy || antiBanLocked;
       proxyToggleInput.setAttribute("aria-checked", String(enabled));
     }
     if (proxyCardEl) {
       proxyCardEl.classList.toggle("is-proxy-active", enabled);
       proxyCardEl.classList.toggle("is-disabled", !enabled);
+      proxyCardEl.classList.toggle("is-antiban-locked", antiBanLocked);
     }
     if (proxyBodyEl) {
       proxyBodyEl.hidden = !enabled;
@@ -145,20 +191,20 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
       proxyUrlInput.value = typeof proxy.url === "string" ? proxy.url : "";
     }
     if (proxyUrlInput) {
-      proxyUrlInput.disabled = busyProxy;
+      proxyUrlInput.disabled = busyProxy || antiBanLocked;
     }
     if (proxyHttp1Input) {
       proxyHttp1Input.checked = Boolean(proxy.forceHttp1);
-      proxyHttp1Input.disabled = busyProxy;
+      proxyHttp1Input.disabled = busyProxy || antiBanLocked;
     }
     if (proxySaveBtn) {
-      proxySaveBtn.disabled = busyProxy;
+      proxySaveBtn.disabled = busyProxy || antiBanLocked;
       proxySaveBtn.textContent = busyProxy
         ? tr("other.slWorking", "处理中…")
         : tr("other.proxySaveBtn", "保存");
     }
     if (proxyTestBtn) {
-      proxyTestBtn.disabled = busyProxyTest || busyProxy;
+      proxyTestBtn.disabled = busyProxyTest || busyProxy || antiBanLocked;
       proxyTestBtn.textContent = busyProxyTest
         ? tr("other.proxyTesting", "测速中…")
         : tr("other.proxyTestBtn", "测速");
@@ -166,7 +212,11 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
 
     if (proxyBadgeEl) {
       const runtimeState = ps.state || (enabled ? "on" : "disabled");
-      if (!enabled || runtimeState === "disabled") {
+      if (antiBanLocked) {
+        proxyBadgeEl.className = "other-status-pill is-off";
+        proxyBadgeEl.textContent = tr("other.antiBanLockedBadge", "防封禁用");
+        proxyBadgeEl.title = tr("other.proxyHintAntiBan", "防封模式已禁止代理注入（可直接使用系统代理）");
+      } else if (!enabled || runtimeState === "disabled") {
         proxyBadgeEl.className = "other-status-pill is-off";
         proxyBadgeEl.textContent = tr("other.proxyBadgeOff", "已关闭");
         proxyBadgeEl.title = "";
@@ -195,7 +245,10 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
 
     if (proxyHintEl) {
       proxyHintEl.classList.remove("is-ok", "is-err", "is-warn");
-      if (state.proxyTest) {
+      if (antiBanLocked) {
+        proxyHintEl.textContent = tr("other.proxyHintAntiBan", "防封模式已禁止代理注入（可直接使用系统代理）");
+        proxyHintEl.title = proxyHintEl.textContent;
+      } else if (state.proxyTest) {
         const res = state.proxyTest;
         if (res.ok) {
           proxyHintEl.classList.add("is-ok");
@@ -229,24 +282,100 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
 
   function render() {
     renderProxy();
+    const abPolicy = buildAntiBanPolicyLocal(state.antiBanLevel);
+    const antiBanEnabled = abPolicy.enabled;
+    const quotaLockedByAntiBan = abPolicy.blockActiveQuotaRpc;
+
+    if (antiBanToggleInput) {
+      antiBanToggleInput.checked = antiBanEnabled;
+      antiBanToggleInput.disabled = busyAntiBan;
+      antiBanToggleInput.setAttribute("aria-checked", String(antiBanEnabled));
+    }
+    if (antiBanCardEl) {
+      antiBanCardEl.classList.toggle("is-antiban-active", antiBanEnabled);
+      antiBanCardEl.setAttribute("data-antiban-level", abPolicy.level);
+    }
+    if (antiBanBadgeEl) {
+      if (abPolicy.level === "high") {
+        antiBanBadgeEl.className = "other-status-pill is-info";
+        antiBanBadgeEl.textContent = tr("other.antiBanLevelHigh", "仅禁高危");
+      } else if (abPolicy.level === "medium") {
+        antiBanBadgeEl.className = "other-status-pill is-warn";
+        antiBanBadgeEl.textContent = tr("other.antiBanLevelMedium", "禁中高危");
+      } else if (abPolicy.level === "strict") {
+        antiBanBadgeEl.className = "other-status-pill is-on";
+        antiBanBadgeEl.textContent = tr("other.antiBanLevelStrict", "极致防封");
+      } else {
+        antiBanBadgeEl.className = "other-status-pill is-muted";
+        antiBanBadgeEl.textContent = tr("other.antiBanBadgeOff", "未开启");
+      }
+    }
+    if (antiBanLevelGroup) {
+      antiBanLevelGroup.querySelectorAll("[data-antiban-level]").forEach((btn) => {
+        const lvl = btn.getAttribute("data-antiban-level");
+        const isCurrent = lvl === abPolicy.level;
+        btn.classList.toggle("is-active", isCurrent);
+        btn.setAttribute("aria-selected", String(isCurrent));
+        btn.disabled = busyAntiBan;
+      });
+    }
+    antiBanTagEls.forEach((tag) => {
+      const kind = tag.getAttribute("data-antiban-tag");
+      const blocked =
+        (kind === "accounts" && abPolicy.blockAccounts) ||
+        (kind === "hostInject" && abPolicy.blockHostInject) ||
+        (kind === "proxy" && abPolicy.blockProxy) ||
+        (kind === "quotaRpc" && abPolicy.blockActiveQuotaRpc);
+      tag.classList.toggle("is-blocked", blocked);
+    });
+    if (antiBanNoteEl) {
+      if (abPolicy.level === "high") {
+        antiBanNoteEl.textContent = tr(
+          "other.antiBanNoteHigh",
+          "仅禁高危：已灰显禁用多账号 OAuth/切号，保留原生壁纸、状态栏、免 TUN 代理与本机额度。"
+        );
+      } else if (abPolicy.level === "medium") {
+        antiBanNoteEl.textContent = tr(
+          "other.antiBanNoteMedium",
+          "禁中高危：已禁多账号、宿主注入与免 TUN 代理，自动还原原版 app.asar 并切至贴背透明/旧版浮窗，保留本机官方额度。"
+        );
+      } else if (abPolicy.level === "strict") {
+        antiBanNoteEl.textContent = tr(
+          "other.antiBanNoteStrict",
+          "极致防封：全面禁用多账号、宿主注入、免 TUN 代理与主动额度 RPC，仅保留官方 CLI statusLine 被动同步与纯本地功能。"
+        );
+      } else {
+        antiBanNoteEl.textContent = tr(
+          "other.antiBanNoteOff",
+          "当前未开启防封拦截，全部功能可自由使用；可按需选择风险档位精准灰显禁用对应能力。"
+        );
+      }
+    }
+
     const enabled = state.quotaQueryEnabled !== false;
     const comp = state.compliance || {};
     const sl = comp.statusLine || {};
 
     if (toggleInput) {
-      toggleInput.checked = enabled;
-      toggleInput.disabled = busyToggle;
-      toggleInput.setAttribute("aria-checked", String(enabled));
+      toggleInput.checked = !quotaLockedByAntiBan && enabled;
+      toggleInput.disabled = busyToggle || quotaLockedByAntiBan;
+      toggleInput.setAttribute("aria-checked", String(!quotaLockedByAntiBan && enabled));
     }
     if (quotaCardEl) {
-      quotaCardEl.classList.toggle("is-disabled", !enabled);
+      quotaCardEl.classList.toggle("is-disabled", !enabled || quotaLockedByAntiBan);
+      quotaCardEl.classList.toggle("is-antiban-locked", quotaLockedByAntiBan);
     }
 
     if (statusBadgeEl) {
-      statusBadgeEl.className = `other-status-pill ${enabled ? "is-on" : "is-off"}`;
-      statusBadgeEl.textContent = enabled
-        ? tr("other.quotaBadgeOn", "已开启")
-        : tr("other.quotaBadgeOff", "已关闭");
+      if (quotaLockedByAntiBan) {
+        statusBadgeEl.className = "other-status-pill is-off";
+        statusBadgeEl.textContent = tr("other.antiBanLockedBadge", "防封禁用");
+      } else {
+        statusBadgeEl.className = `other-status-pill ${enabled ? "is-on" : "is-off"}`;
+        statusBadgeEl.textContent = enabled
+          ? tr("other.quotaBadgeOn", "已开启")
+          : tr("other.quotaBadgeOff", "已关闭");
+      }
     }
 
     if (channelValEl) {
@@ -254,6 +383,8 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
         channelValEl.textContent = tr("other.channelDisabled", "已停用");
       } else if (comp.activeSource === "official_statusline" || sl.fresh) {
         channelValEl.textContent = tr("other.channelStatusLine", "CLI 回调");
+      } else if (quotaLockedByAntiBan) {
+        channelValEl.textContent = tr("other.channelPassiveOnly", "仅官方被动");
       } else if (comp.hasLocalLs || comp.activeSource === "official_local_ls") {
         channelValEl.textContent = tr("other.channelLocalLs", "本机官方");
       } else {
@@ -334,8 +465,88 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
     }
   }
 
+  async function applyAntiBanLevel(nextLevel) {
+    if (busyAntiBan || destroyed) return;
+    const normalizedLevel = normalizeAntiBanLevelLocal(nextLevel);
+    if (normalizedLevel === state.antiBanLevel) return;
+    busyAntiBan = true;
+    render();
+
+    try {
+      const res = await requestJson("/api/preferences/anti-ban", {
+        method: "POST",
+        body: JSON.stringify({ level: normalizedLevel }),
+      });
+      if (destroyed) return;
+      const persistedLevel = normalizeAntiBanLevelLocal(res?.antiBanLevel, Boolean(res?.antiBanMode));
+      state.antiBanLevel = persistedLevel;
+      state.antiBanMode = persistedLevel !== "off";
+      if (persistedLevel !== "off") {
+        lastNonOffAntiBanLevel = persistedLevel;
+      }
+      if (res?.proxy && typeof res.proxy === "object") {
+        state.proxy = { ...state.proxy, ...res.proxy };
+      }
+      if (res?.proxyStatus && typeof res.proxyStatus === "object") {
+        state.proxyStatus = res.proxyStatus;
+      }
+      if (typeof res?.quotaQueryEnabled === "boolean") {
+        state.quotaQueryEnabled = res.quotaQueryEnabled;
+      }
+      if (res?.quotaCompliance && typeof res.quotaCompliance === "object") {
+        state.compliance = res.quotaCompliance;
+      }
+      onAntiBanModeChange?.(persistedLevel, res);
+
+      const queuedRestoreRestart = Boolean(res?.asarRestore?.queuedForExit);
+      const queuedInstallRestart = Boolean(res?.asarInstall?.queuedForExit);
+      if (persistedLevel === "high") {
+        onToast?.(
+          queuedInstallRestart
+            ? tr("other.toastAntiBanHighRestart", "已切回「仅禁高危」并恢复原设置；重启一次 Antigravity 即可恢复原生注入")
+            : tr("other.toastAntiBanHigh", "防封已设为「仅禁高危」：多账号切号已禁用，壁纸/代理/额度保持可用"),
+          "success"
+        );
+      } else if (persistedLevel === "medium") {
+        onToast?.(
+          queuedRestoreRestart
+            ? tr("other.toastAntiBanMediumRestart", "防封已设为「禁中高危」；请重启一次 Antigravity 完成原版 app.asar 还原")
+            : tr("other.toastAntiBanMedium", "防封已设为「禁中高危」：已禁多账号、宿主注入与免 TUN 代理，保留本机官方额度"),
+          "success"
+        );
+      } else if (persistedLevel === "strict") {
+        onToast?.(
+          queuedRestoreRestart
+            ? tr("other.toastAntiBanEnabledRestart", "已开启极致防封；请重启一次 Antigravity 完成原版 app.asar 还原")
+            : tr("other.toastAntiBanEnabled", "已开启极致防封：全部风险项已禁灰，仅保留官方 CLI statusLine 与纯本地功能"),
+          "success"
+        );
+      } else {
+        onToast?.(
+          queuedInstallRestart
+            ? tr("other.toastAntiBanDisabledRestart", "已关闭防封模式并恢复原设置；重启一次 Antigravity 即可恢复原生注入")
+            : tr("other.toastAntiBanDisabled", "已关闭防封模式，恢复全部功能可用"),
+          "info"
+        );
+      }
+    } catch (err) {
+      if (destroyed) return;
+      render();
+      onToast?.(err?.message || tr("other.toastAntiBanFailed", "切换防封模式失败"), "error");
+    } finally {
+      busyAntiBan = false;
+      render();
+    }
+  }
+
+  async function handleToggleAntiBan() {
+    if (!antiBanToggleInput || busyAntiBan || destroyed) return;
+    const nextEnabled = Boolean(antiBanToggleInput.checked);
+    await applyAntiBanLevel(nextEnabled ? lastNonOffAntiBanLevel || "medium" : "off");
+  }
+
   async function handleToggleQuota() {
-    if (!toggleInput || busyToggle || destroyed) return;
+    if (!toggleInput || busyToggle || destroyed || buildAntiBanPolicyLocal(state.antiBanLevel).blockActiveQuotaRpc) return;
     const nextEnabled = Boolean(toggleInput.checked);
     busyToggle = true;
     render();
@@ -445,7 +656,7 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
   }
 
   async function saveProxyPatch(patch, { successToast = "" } = {}) {
-    if (busyProxy || destroyed) return false;
+    if (busyProxy || destroyed || buildAntiBanPolicyLocal(state.antiBanLevel).blockProxy) return false;
     busyProxy = true;
     state.proxyTest = null;
     render();
@@ -521,7 +732,7 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
   }
 
   async function handleTestProxy() {
-    if (busyProxyTest || busyProxy || destroyed) return;
+    if (busyProxyTest || busyProxy || destroyed || buildAntiBanPolicyLocal(state.antiBanLevel).blockProxy) return;
     busyProxyTest = true;
     state.proxyTest = null;
     render();
@@ -587,6 +798,21 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
     cleanups.push(() => proxyHttp1Input.removeEventListener("change", onHttp1Change));
   }
 
+  if (antiBanToggleInput) {
+    const onAntiBanChange = () => void handleToggleAntiBan();
+    antiBanToggleInput.addEventListener("change", onAntiBanChange);
+    cleanups.push(() => antiBanToggleInput.removeEventListener("change", onAntiBanChange));
+  }
+  if (antiBanLevelGroup) {
+    antiBanLevelGroup.querySelectorAll("[data-antiban-level]").forEach((btn) => {
+      const onLevelClick = () => {
+        const lvl = btn.getAttribute("data-antiban-level") || "off";
+        void applyAntiBanLevel(lvl);
+      };
+      btn.addEventListener("click", onLevelClick);
+      cleanups.push(() => btn.removeEventListener("click", onLevelClick));
+    });
+  }
   if (toggleInput) {
     const onChange = () => void handleToggleQuota();
     toggleInput.addEventListener("change", onChange);
@@ -625,7 +851,29 @@ export function createOtherHub({ apiFetch, t, onQuotaEnabledChange, onLiteModeCh
       if (prefs.quotaCompliance && typeof prefs.quotaCompliance === "object") {
         state.compliance = prefs.quotaCompliance;
       }
+      state.antiBanLevel = normalizeAntiBanLevelLocal(prefs.antiBanLevel, Boolean(prefs.antiBanMode));
+      state.antiBanMode = state.antiBanLevel !== "off";
+      if (state.antiBanLevel !== "off") {
+        lastNonOffAntiBanLevel = state.antiBanLevel;
+      }
       state.liteMode = Boolean(prefs.liteMode);
+      render();
+    },
+    setAntiBanLevel(level) {
+      state.antiBanLevel = normalizeAntiBanLevelLocal(level);
+      state.antiBanMode = state.antiBanLevel !== "off";
+      if (state.antiBanLevel !== "off") {
+        lastNonOffAntiBanLevel = state.antiBanLevel;
+      }
+      render();
+    },
+    setAntiBanMode(enabled) {
+      const lvl = typeof enabled === "string" ? normalizeAntiBanLevelLocal(enabled) : enabled ? "strict" : "off";
+      state.antiBanLevel = lvl;
+      state.antiBanMode = lvl !== "off";
+      if (lvl !== "off") {
+        lastNonOffAntiBanLevel = lvl;
+      }
       render();
     },
     setQuotaEnabled(enabled, compliance = null) {

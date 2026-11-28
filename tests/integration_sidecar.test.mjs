@@ -488,6 +488,13 @@ test('SidecarServer E2E: X-Sidecar-Token auth, Follow Latest anti-hijack, legacy
     assert.equal(fs.existsSync(handle.paths.backdropLauncherCmd), true);
   }
 
+  // Unlock medium anti-ban default before testing CDP / ASAR host theme injection schemes
+  const unlockAbRes = await (
+    await jsonPost('/api/preferences/anti-ban', { level: 'off' })
+  ).json();
+  assert.equal(unlockAbRes.ok, true);
+  assert.equal(unlockAbRes.antiBanLevel, 'off');
+
   // Scheme 2 (CDP Crisp CSS) toggle generates zero-console CDP launchers (.vbs/.cmd/.lnk) without touching config.json
   const cdpModeRes = await (
     await jsonPost('/api/theme/backdrop/action', {

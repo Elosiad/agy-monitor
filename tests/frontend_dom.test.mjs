@@ -994,6 +994,8 @@ test('Other tab & quota master toggle: default ON, turning OFF stops all /api/qu
               return {
                 language: 'zh-CN',
                 windowCap: 512000,
+                antiBanLevel: 'off',
+                antiBanMode: false,
                 quotaQueryEnabled: quotaEnabled,
                 quotaCompliance: buildCompliance(),
                 prompts: [],

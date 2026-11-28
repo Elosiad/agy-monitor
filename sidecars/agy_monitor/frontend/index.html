@@ -604,6 +604,10 @@
 
         <!-- 美化面板：色调、图片壁纸、语言与宿主边界说明 -->
         <div class="monitor-tab-panel monitor-theme-panel" id="panelTheme" data-subnav-panel="theme" hidden>
+          <div class="antiban-banner" id="themeAntiBanBanner" role="status" hidden>
+            <span class="antiban-banner-dot" aria-hidden="true"></span>
+            <span class="antiban-banner-text" data-i18n="theme.antiBanBanner">防封模式已开启：已切换为零侵入「贴背透明」与「旧版浮窗」并还原原版 app.asar，宿主注入与主窗汉化已禁用。</span>
+          </div>
           <!-- 模块一：色调与自定义方案保存 -->
           <section class="theme-section" aria-label="色调与撞色配置">
             <div class="theme-section-header">
@@ -785,9 +789,9 @@
               <div class="wallpaper-options-row">
                 <span class="theme-sub-label" data-i18n="backdrop.modeLabel">方案</span>
                 <div class="filter-tab-group" id="hostThemeModeGroup" role="tablist" aria-label="整机美化渲染方案">
-                  <button class="filter-tab" type="button" data-host-mode="backdrop" aria-selected="false" data-i18n="backdrop.modeBackdrop">贴背透明</button>
+                  <button class="filter-tab is-active" type="button" data-host-mode="backdrop" aria-selected="true" data-i18n="backdrop.modeBackdrop">贴背透明</button>
                   <button class="filter-tab" type="button" data-host-mode="cdp" aria-selected="false" data-i18n="backdrop.modeCdp">调试注入</button>
-                  <button class="filter-tab is-active" type="button" data-host-mode="inject" aria-selected="true" data-i18n="backdrop.modeInject">原生注入 (推荐)</button>
+                  <button class="filter-tab" type="button" data-host-mode="inject" aria-selected="false" data-i18n="backdrop.modeInject">原生注入 (推荐)</button>
                 </div>
               </div>
 
@@ -843,9 +847,9 @@
               <div class="wallpaper-options-row">
                 <span class="theme-sub-label" data-i18n="nativeHud.modeLabel">方式</span>
                 <div class="filter-tab-group" id="nativeHudModeGroup" role="tablist" aria-label="状态栏挂载方式">
-                  <button class="filter-tab is-active" type="button" data-hud-mode="asar" aria-selected="true" data-i18n="nativeHud.modeAsar">原生持久 (推荐)</button>
+                  <button class="filter-tab" type="button" data-hud-mode="asar" aria-selected="false" data-i18n="nativeHud.modeAsar">原生持久 (推荐)</button>
                   <button class="filter-tab" type="button" data-hud-mode="cdp" aria-selected="false" data-i18n="nativeHud.modeCdp">临时热加载</button>
-                  <button class="filter-tab" type="button" data-hud-mode="uia" aria-selected="false" data-i18n="nativeHud.modeUia">旧版浮窗</button>
+                  <button class="filter-tab is-active" type="button" data-hud-mode="uia" aria-selected="true" data-i18n="nativeHud.modeUia">旧版浮窗</button>
                 </div>
               </div>
 
@@ -890,6 +894,10 @@
 
         <!-- 账号面板：多账号 OAuth 授权 / 导入 / 额度监控 / 安全无感切换 -->
         <div class="monitor-tab-panel monitor-accounts-panel" id="panelAccounts" data-subnav-panel="accounts" hidden>
+          <div class="antiban-banner" id="accAntiBanBanner" role="status" hidden>
+            <span class="antiban-banner-dot" aria-hidden="true"></span>
+            <span class="antiban-banner-text" data-i18n="accounts.antiBanBanner">防封模式已开启：多账号 OAuth 抓取、凭证导入与自动切号已全部灰显禁用，可在「其他」页随时关闭。</span>
+          </div>
           <section class="acc-toolbar-card" aria-label="账号管理顶部操作">
             <div class="acc-toolbar-actions">
               <button class="acc-top-btn is-primary" id="accOauthBtn" type="button" title="捕获当前已登录账号或通过官方 OAuth 授权新增账号">
@@ -1051,21 +1059,21 @@
 
         <!-- 其他面板：紧凑设置项 -->
         <div class="monitor-tab-panel monitor-other-panel" id="panelOther" data-subnav-panel="other" aria-label="其他设置" data-i18n-aria="other.ariaLabel" hidden>
-          <!-- 选项零（顶部，默认开启）：免 TUN 代理 -->
-          <section class="other-card is-proxy-active" id="otherProxyCard" aria-label="免 TUN 独立代理" data-i18n-aria="other.proxyAriaLabel">
+          <!-- 选项零（顶部）：免 TUN 代理（默认由防封模式「禁中高危」禁用，降低风险级别后可开启） -->
+          <section class="other-card is-disabled is-antiban-locked" id="otherProxyCard" aria-label="免 TUN 独立代理" data-i18n-aria="other.proxyAriaLabel">
             <div class="other-card-head">
               <div class="other-card-title-group">
                 <span class="other-card-title" data-i18n="other.proxyTitle">免 TUN 代理</span>
                 <span class="other-card-sub" data-i18n="other.proxySub">独立代理 Antigravity，无需开启全局 TUN</span>
               </div>
               <div class="other-card-controls">
-                <span class="other-status-pill is-on" id="otherProxyBadge" data-i18n="other.proxyBadgeOn">已开启</span>
+                <span class="other-status-pill is-off" id="otherProxyBadge" data-i18n="other.antiBanLockedBadge">防封禁用</span>
                 <label class="other-switch">
                   <input
                     type="checkbox"
                     id="otherProxyToggle"
-                    checked
-                    aria-checked="true"
+                    disabled
+                    aria-checked="false"
                     aria-label="开启或关闭免 TUN 代理"
                     data-i18n-aria="other.proxyToggleAria"
                   />
@@ -1074,7 +1082,7 @@
               </div>
             </div>
 
-            <div class="other-proxy-body" id="otherProxyBody">
+            <div class="other-proxy-body" id="otherProxyBody" hidden>
               <div class="other-proxy-input-row">
                 <input
                   class="other-cmd-input other-proxy-input"
@@ -1094,8 +1102,58 @@
                   <input type="checkbox" id="otherProxyHttp1Toggle" aria-label="强制 HTTP/1.1" />
                   <span data-i18n="other.proxyHttp1Label">强制 HTTP/1.1</span>
                 </label>
-                <span class="other-proxy-hint" id="otherProxyHint" data-i18n="other.proxyHintAuto">自动跟随系统代理</span>
+                <span class="other-proxy-hint" id="otherProxyHint" data-i18n="other.proxyHintAntiBan">防封模式已禁止代理注入（可直接使用系统代理）</span>
               </div>
+            </div>
+          </section>
+
+          <!-- 选项零-B：防封模式（默认「禁中高危」，可自由选择四档风险级别） -->
+          <section class="other-card is-antiban-active" id="otherAntiBanCard" data-antiban-level="medium" aria-label="防封模式" data-i18n-aria="other.antiBanAriaLabel">
+            <div class="other-card-head">
+              <div class="other-card-title-group">
+                <span class="other-card-title" data-i18n="other.antiBanTitle">防封模式</span>
+                <span class="other-card-sub" data-i18n="other.antiBanSub">禁用多账号切号、宿主注入、独立代理与主动额度轮询</span>
+              </div>
+              <div class="other-card-controls">
+                <span class="other-status-pill is-warn" id="otherAntiBanBadge" data-i18n="other.antiBanLevelMedium">禁中高危</span>
+                <label class="other-switch">
+                  <input
+                    type="checkbox"
+                    id="otherAntiBanToggle"
+                    checked
+                    aria-checked="true"
+                    aria-label="开启或关闭防封模式"
+                    data-i18n-aria="other.antiBanToggleAria"
+                  />
+                  <span class="other-switch-slider" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="other-antiban-level-row">
+              <span class="other-antiban-level-label" data-i18n="other.antiBanLevelLabel">风险级别</span>
+              <div
+                class="filter-tab-group other-antiban-levels"
+                id="otherAntiBanLevelGroup"
+                role="tablist"
+                aria-label="防封风险级别"
+                data-i18n-aria="other.antiBanLevelAria"
+              >
+                <button class="filter-tab" type="button" role="tab" data-antiban-level="off" aria-selected="false" data-i18n="other.antiBanLevelOff">关闭</button>
+                <button class="filter-tab" type="button" role="tab" data-antiban-level="high" aria-selected="false" data-i18n="other.antiBanLevelHigh">仅禁高危</button>
+                <button class="filter-tab is-active" type="button" role="tab" data-antiban-level="medium" aria-selected="true" data-i18n="other.antiBanLevelMedium">禁中高危</button>
+                <button class="filter-tab" type="button" role="tab" data-antiban-level="strict" aria-selected="false" data-i18n="other.antiBanLevelStrict">极致防封</button>
+              </div>
+            </div>
+
+            <div class="other-antiban-tags">
+              <span class="other-antiban-tag is-blocked" data-antiban-tag="accounts" data-i18n="other.antiBanTagAccounts">多账号 OAuth/切号</span>
+              <span class="other-antiban-tag is-blocked" data-antiban-tag="hostInject" data-i18n="other.antiBanTagHostInject">app.asar/CDP 注入</span>
+              <span class="other-antiban-tag is-blocked" data-antiban-tag="proxy" data-i18n="other.antiBanTagProxy">免 TUN 代理</span>
+              <span class="other-antiban-tag" data-antiban-tag="quotaRpc" data-i18n="other.antiBanTagQuotaRpc">主动额度 RPC</span>
+            </div>
+            <div class="other-antiban-note" id="otherAntiBanNote" data-i18n="other.antiBanNoteMedium">
+              禁中高危：已禁多账号、宿主注入与免 TUN 代理，自动还原原版 app.asar 并切至贴背透明/旧版浮窗，保留本机官方额度。
             </div>
           </section>
 
@@ -1188,7 +1246,7 @@
           <div class="boost-toolbar">
             <div class="boost-toolbar-left">
               <span class="boost-toolbar-title">增强</span>
-              <span class="other-status-pill is-muted" id="boostCountBadge">0/3</span>
+              <span class="other-status-pill is-muted" id="boostCountBadge">0/5</span>
             </div>
             <div class="boost-toolbar-actions">
               <button class="theme-pill-btn is-primary" id="boostEnableAllBtn" type="button">全部启用</button>
@@ -1274,6 +1332,58 @@
                 </label>
               </div>
             </div>
+
+            <div class="boost-row" role="listitem" data-boost-row="ttftBoost">
+              <div class="boost-row-text">
+                <span class="boost-row-title">首字优化</span>
+                <span class="boost-row-desc">读图先压 WebP 缩尺寸，减少首字卡顿</span>
+              </div>
+              <div class="boost-row-controls">
+                <button
+                  class="boost-info-btn"
+                  type="button"
+                  data-boost-info="ttftBoost"
+                  aria-label="查看「首字优化」介绍"
+                  title="移入预览，点击全屏查看"
+                >?</button>
+                <label class="other-switch">
+                  <input
+                    type="checkbox"
+                    id="boostToggleTtftBoost"
+                    data-boost-toggle="ttftBoost"
+                    aria-checked="false"
+                    aria-label="启用首字优化"
+                  />
+                  <span class="other-switch-slider" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="boost-row" role="listitem" data-boost-row="auditSaver">
+              <div class="boost-row-text">
+                <span class="boost-row-title">防审省额度</span>
+                <span class="boost-row-desc">顺应白名单减少误审，监测隐性消耗</span>
+              </div>
+              <div class="boost-row-controls">
+                <button
+                  class="boost-info-btn"
+                  type="button"
+                  data-boost-info="auditSaver"
+                  aria-label="查看「防审省额度」介绍"
+                  title="移入预览，点击查看实时自检与介绍"
+                >?</button>
+                <label class="other-switch">
+                  <input
+                    type="checkbox"
+                    id="boostToggleAuditSaver"
+                    data-boost-toggle="auditSaver"
+                    aria-checked="false"
+                    aria-label="启用防审省额度"
+                  />
+                  <span class="other-switch-slider" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
           </div>
         </div>
       </main>
@@ -1283,6 +1393,9 @@
     <div class="boost-hover-card" id="boostHoverCard" role="tooltip" hidden>
       <div class="boost-hover-title" id="boostHoverTitle"></div>
       <p class="boost-hover-text" id="boostHoverText"></p>
+      <div class="boost-hover-media" id="boostHoverMedia" hidden>
+        <img class="boost-hover-img" id="boostHoverImg" alt="" loading="lazy" />
+      </div>
       <div class="boost-hover-hint">点击展开全屏介绍</div>
     </div>
 
@@ -1302,6 +1415,38 @@
         </div>
         <div class="boost-detail-body">
           <p class="boost-detail-text" id="boostDetailText"></p>
+          <figure class="boost-detail-media" id="boostDetailMedia" hidden>
+            <img class="boost-detail-img" id="boostDetailImg" alt="" loading="lazy" title="点击切换缩放" />
+            <figcaption class="boost-detail-caption" id="boostDetailCaption" hidden></figcaption>
+          </figure>
+          <section class="boost-detail-audit" id="boostDetailAudit" aria-label="后台审查与 4 倍额度自检" hidden>
+            <div class="boost-audit-head">
+              <div class="boost-audit-head-left">
+                <span class="boost-audit-title">实时审查与 4× 风险自检</span>
+                <span class="other-status-pill is-muted" id="boostDetailAuditBadge">检测中</span>
+              </div>
+              <button class="theme-pill-btn boost-audit-refresh" id="boostDetailAuditRefreshBtn" type="button">刷新</button>
+            </div>
+            <div class="boost-audit-grid">
+              <div class="boost-audit-stat">
+                <span class="boost-audit-label">4× 自定义代理</span>
+                <span class="boost-audit-value" id="boostAudit4xVal">--</span>
+              </div>
+              <div class="boost-audit-stat">
+                <span class="boost-audit-label">Stage 1 白名单直放</span>
+                <span class="boost-audit-value" id="boostAuditS1Val">--</span>
+              </div>
+              <div class="boost-audit-stat">
+                <span class="boost-audit-label">Stage 2 / 429 限流</span>
+                <span class="boost-audit-value" id="boostAuditS2Val">--</span>
+              </div>
+              <div class="boost-audit-stat">
+                <span class="boost-audit-label">Stage 3 大模型复审</span>
+                <span class="boost-audit-value" id="boostAuditS3Val">--</span>
+              </div>
+            </div>
+            <p class="boost-audit-summary" id="boostAuditSummary">正在读取本机只读遥测…</p>
+          </section>
         </div>
         <div class="boost-detail-foot">
           <button class="theme-pill-btn is-primary" id="boostDetailToggleBtn" type="button">立即启用</button>

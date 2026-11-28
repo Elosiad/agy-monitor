@@ -6,16 +6,20 @@
  * - Only exposes tools belonging to enabled switches (`batchOps`, `compactOutput`, `outlineFirst`).
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { resolvePaths } from './paths.mjs';
 import {
+  inspectAuditTelemetry,
   normalizeBoostConfig,
   readBoostConfigSync,
   runApplyEdits,
   runBatchSearch,
   runChecks,
   runCompactCommand,
+  runOptimizeAndReadImages,
   runQuickOutline,
   runReadSlices,
 } from './boost_tools.mjs';
@@ -211,6 +215,53 @@ const TOOL_SPECS = [
       return runReadSlices({ ...args, compact: boost.compactOutput });
     },
   },
+  {
+    feature: 'ttftBoost',
+    definition: {
+      name: 'boost_read_image',
+      description:
+        'Compress & downscale 1-6 local raster images (default <=1280px WebP q78, zero-dep JPEG fallback) and return lightweight inline images + cached paths to prevent Gemini TTFT slowdowns.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string', description: 'Optional base working directory' },
+          path: { type: 'string', description: 'Single local image file path' },
+          paths: {
+            type: 'array',
+            description: 'Up to 6 local image file paths (PNG/JPEG/WebP/GIF/BMP)',
+            items: { type: 'string' },
+          },
+          maxEdge: { type: 'integer', description: 'Max longest edge in pixels (256-2048, default 1280)' },
+          quality: { type: 'integer', description: 'Compression quality (40-95, default 78)' },
+          format: { type: 'string', enum: ['webp', 'jpeg'], description: 'Preferred output format (default webp)' },
+          inline: { type: 'boolean', description: 'Return MCP image blocks directly (default true)' },
+        },
+      },
+    },
+    async handler(args, _boost, ctx) {
+      const cacheDir = ctx?.paths?.pluginDataDir ? path.join(ctx.paths.pluginDataDir, 'ttft_image_cache') : '';
+      return runOptimizeAndReadImages({ ...args, cacheDir });
+    },
+  },
+  {
+    feature: 'auditSaver',
+    definition: {
+      name: 'boost_audit_status',
+      description:
+        'Read-only inspection of Antigravity Stage 1/2/3 background safety review overhead, genuine HTTP 429 rate limits, and 4x custom agent billing risks.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+    },
+    async handler(_args, _boost, ctx) {
+      const pluginsRoot = ctx?.paths?.geminiConfigDir ? path.join(ctx.paths.geminiConfigDir, 'plugins') : undefined;
+      return inspectAuditTelemetry({
+        lsLogPath: ctx?.paths?.lsLogPath,
+        pluginsRoot,
+      });
+    },
+  },
 ];
 
 const SPEC_BY_NAME = new Map(TOOL_SPECS.map((s) => [s.definition.name, s]));
@@ -251,7 +302,7 @@ export function createBoostMcpDispatcher({ corePaths, getBoostConfig } = {}) {
         id,
         result: {
           protocolVersion: clientVersion,
-          capabilities: { tools: {} },
+          capabilities: { tools: { listChanged: true } },
           serverInfo: {
             name: 'agy-monitor-boost-mcp',
             version: '1.0.0',
@@ -301,13 +352,15 @@ export function createBoostMcpDispatcher({ corePaths, getBoostConfig } = {}) {
 
       const args = isPlainObject(params.arguments) ? params.arguments : {};
       try {
-        const res = await spec.handler(args, boost);
-        const text = typeof res?.text === 'string' ? res.text : JSON.stringify(res, null, 2);
+        const res = await spec.handler(args, boost, { paths });
+        const content = Array.isArray(res?.content) && res.content.length > 0
+          ? res.content
+          : [{ type: 'text', text: typeof res?.text === 'string' ? res.text : JSON.stringify(res, null, 2) }];
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            content: [{ type: 'text', text }],
+            content,
             ...(res?.ok === false ? { isError: true } : {}),
           },
         };
@@ -329,8 +382,83 @@ export function createBoostMcpDispatcher({ corePaths, getBoostConfig } = {}) {
 }
 
 async function runStdioServer() {
-  const dispatch = createBoostMcpDispatcher();
+  const paths = resolvePaths();
+  const dispatch = createBoostMcpDispatcher({ corePaths: paths });
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+  let initialized = false;
+  let closed = false;
+  let lastBoostKey = JSON.stringify(readBoostConfigSync(paths.userPrefsFile));
+  let watcher = null;
+  let debounceTimer = null;
+  let pollTimer = null;
+
+  const notifyIfBoostChanged = () => {
+    if (closed || !initialized) return;
+    const nextKey = JSON.stringify(readBoostConfigSync(paths.userPrefsFile));
+    if (nextKey === lastBoostKey) return;
+    lastBoostKey = nextKey;
+    try {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n`);
+    } catch {
+      // Ignore broken pipe during shutdown.
+    }
+  };
+
+  const scheduleCheck = () => {
+    if (closed || !initialized) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      notifyIfBoostChanged();
+    }, 120);
+    debounceTimer.unref?.();
+  };
+
+  const tryAttachWatcher = () => {
+    if (closed || watcher) return;
+    const dir = path.dirname(paths.userPrefsFile);
+    const base = path.basename(paths.userPrefsFile).toLowerCase();
+    try {
+      if (!fs.existsSync(dir)) return;
+      watcher = fs.watch(dir, { persistent: false }, (_evt, filename) => {
+        if (!filename || String(filename).toLowerCase().includes(base) || String(filename).toLowerCase().includes('user_prefs')) {
+          scheduleCheck();
+        }
+      });
+      watcher.on('error', () => {
+        try { watcher?.close(); } catch {}
+        watcher = null;
+      });
+    } catch {
+      watcher = null;
+    }
+  };
+
+  const startWatching = () => {
+    if (closed || initialized) return;
+    initialized = true;
+    lastBoostKey = JSON.stringify(readBoostConfigSync(paths.userPrefsFile));
+    tryAttachWatcher();
+    // Lightweight unref'd fallback poll handles pre-existing missing dirs & network/atomic rename edge cases.
+    pollTimer = setInterval(() => {
+      if (!watcher) tryAttachWatcher();
+      notifyIfBoostChanged();
+    }, 1500);
+    pollTimer.unref?.();
+  };
+
+  const cleanupWatchers = () => {
+    closed = true;
+    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (watcher) {
+      try { watcher.close(); } catch {}
+      watcher = null;
+    }
+  };
+
+  rl.on('close', cleanupWatchers);
   rl.on('line', async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -344,6 +472,11 @@ async function runStdioServer() {
     const resp = await dispatch(parsed);
     if (resp) {
       process.stdout.write(`${JSON.stringify(resp)}\n`);
+    }
+    if (parsed?.method === 'initialize' || parsed?.method === 'notifications/initialized') {
+      startWatching();
+    } else if (parsed?.method === 'tools/list') {
+      lastBoostKey = JSON.stringify(readBoostConfigSync(paths.userPrefsFile));
     }
   });
 }

@@ -114,7 +114,7 @@ function createMockDriver(initialLive = null) {
   };
 }
 
-function createFixture(t, { liveCred = null, quotaPayload = null, sendLog = [] } = {}) {
+function createFixture(t, { liveCred = null, quotaPayload = null, sendLog = [], antiBanLevel = 'off' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-accounts-test-'));
   const paths = resolvePaths({
     appDataDir: path.join(root, 'antigravity'),
@@ -122,6 +122,12 @@ function createFixture(t, { liveCred = null, quotaPayload = null, sendLog = [] }
     pluginDataDir: path.join(root, 'antigravity', 'plugin_data', 'agy-monitor'),
     sidecarDataDir: path.join(root, 'antigravity', 'sidecar_data', 'agy-monitor', 'agy_monitor', 'data'),
   });
+  fs.mkdirSync(path.dirname(paths.userPrefsFile), { recursive: true });
+  fs.writeFileSync(
+    paths.userPrefsFile,
+    JSON.stringify({ antiBanLevel, antiBanMode: antiBanLevel !== 'off' }),
+    'utf8',
+  );
   const storage = createStorage(paths);
   const driver = createMockDriver(liveCred);
 

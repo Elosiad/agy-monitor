@@ -357,8 +357,10 @@ async function copyTextToClipboard(text) {
 export function createAccountsHub({
   apiFetch,
   onToast,
+  initialAntiBanMode = false,
 } = {}) {
   const panelEl = document.getElementById("panelAccounts");
+  const antiBanBannerEl = document.getElementById("accAntiBanBanner");
   const listEl = document.getElementById("accList");
   const countBadgeEl = document.getElementById("accCountBadge");
   const vaultBadgeEl = document.getElementById("accVaultBadge");
@@ -458,6 +460,7 @@ export function createAccountsHub({
 
   let destroyed = false;
   let tabActive = false;
+  let antiBanMode = Boolean(initialAntiBanMode);
   let quotaQueryEnabled = true;
   let officialActiveOnly = true;
   let pollTimer = null;
@@ -1712,6 +1715,42 @@ export function createAccountsHub({
     }
   }
 
+  function applyAntiBanUi() {
+    if (antiBanBannerEl) {
+      antiBanBannerEl.hidden = !antiBanMode;
+    }
+    if (panelEl) {
+      panelEl.classList.toggle("is-antiban-locked", antiBanMode);
+      panelEl
+        .querySelectorAll(".acc-toolbar-card, .acc-summary-card, .acc-group-bar, .acc-filter-bar, .acc-list")
+        .forEach((el) => {
+          el.classList.toggle("is-antiban-locked", antiBanMode);
+        });
+    }
+    if (antiBanMode) {
+      closeAllModals();
+    }
+    [
+      oauthBtn,
+      importBtn,
+      settingsBtn,
+      sortBtn,
+      rollbackBtn,
+      addGroupToggleBtn,
+      renewAtBtn,
+      batchRefreshBtn,
+      disableAbnormalBtn,
+    ].forEach((btn) => {
+      if (btn) {
+        btn.disabled = antiBanMode || btn.disabled;
+        if (!antiBanMode && btn !== renewAtBtn && btn !== batchRefreshBtn && btn !== disableAbnormalBtn) {
+          btn.disabled = false;
+        }
+        btn.classList.toggle("is-antiban-disabled", antiBanMode);
+      }
+    });
+  }
+
   function renderAll({ force = true } = {}) {
     if (panelEl) {
       panelEl.classList.toggle("is-quota-disabled", !quotaQueryEnabled);
@@ -1723,6 +1762,7 @@ export function createAccountsHub({
     renderStatusBanner();
     renderFilterBar();
     renderAccountList({ force });
+    applyAntiBanUi();
   }
 
   async function persistSettingsPatch(patch, { silent = true } = {}) {
@@ -1744,7 +1784,7 @@ export function createAccountsHub({
   }
 
   async function refresh({ silent = false } = {}) {
-    if (destroyed || loading) return null;
+    if (destroyed || loading || antiBanMode) return null;
     loading = true;
     try {
       const data = await requestJson("/api/accounts", { method: "GET" });
@@ -1832,7 +1872,7 @@ export function createAccountsHub({
 
   function syncPolling() {
     const needFastPoll = Boolean(state.pendingResume || state.pendingOauth);
-    const shouldPoll = (tabActive || needFastPoll) && !destroyed;
+    const shouldPoll = !antiBanMode && (tabActive || needFastPoll) && !destroyed;
     const targetMs = needFastPoll ? FAST_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS;
     if (!shouldPoll) {
       if (pollTimer) {
@@ -1857,6 +1897,7 @@ export function createAccountsHub({
   }
 
   function openOauthModal() {
+    if (antiBanMode) return;
     resetDirectOauthUI();
     if (oauthCurrentHintEl) {
       oauthCurrentHintEl.textContent = state.currentEmail
@@ -1961,6 +2002,7 @@ export function createAccountsHub({
   }
 
   function openImportModal() {
+    if (antiBanMode) return;
     if (importTextarea) importTextarea.value = "";
     if (importEmailInput) importEmailInput.value = "";
     if (importRemarkInput) importRemarkInput.value = "";
@@ -2015,7 +2057,7 @@ export function createAccountsHub({
   }
 
   async function handleSwitchAccountDirect(acc) {
-    if (!acc || !acc.id || switchingAccountId) return;
+    if (antiBanMode || !acc || !acc.id || switchingAccountId) return;
     switchingAccountId = acc.id;
     renderAccountList();
     try {
@@ -2444,7 +2486,7 @@ export function createAccountsHub({
   }
 
   async function handleBatchRenewAt() {
-    if (batchRenewingAt || batchRefreshing) return;
+    if (antiBanMode || batchRenewingAt || batchRefreshing) return;
     const nowMs = Date.now();
     const targets = getGroupFilteredAccounts().filter((a) => {
       if (!a || a.enabled === false) return false;
@@ -2490,7 +2532,7 @@ export function createAccountsHub({
   }
 
   async function handleBatchRefreshAll() {
-    if (!quotaQueryEnabled || batchRefreshing || batchRenewingAt) return;
+    if (antiBanMode || !quotaQueryEnabled || batchRefreshing || batchRenewingAt) return;
     const nowMs = Date.now();
     // Skip blocking abnormal accounts; under official active-only compliance, only refresh the live active account
     const targets = getGroupFilteredAccounts().filter(
@@ -2588,6 +2630,7 @@ export function createAccountsHub({
   }
 
   async function handleRollbackBackup() {
+    if (antiBanMode) return;
     if (rollbackBtn) rollbackBtn.disabled = true;
     try {
       await requestJson("/api/accounts/rollback", {
@@ -2660,6 +2703,7 @@ export function createAccountsHub({
   }
 
   function openSettingsModal() {
+    if (antiBanMode) return;
     if (settingRefreshMinInput) {
       settingRefreshMinInput.value = String(
         Number.isFinite(Number(state.settings.quotaRefreshIntervalMin))
@@ -2899,6 +2943,14 @@ export function createAccountsHub({
 
   return {
     refresh,
+    setAntiBanMode(nextEnabled) {
+      antiBanMode = Boolean(nextEnabled);
+      applyAntiBanUi();
+      syncPolling();
+      if (!antiBanMode && tabActive) {
+        void refresh({ silent: true });
+      }
+    },
     setQuotaEnabled(nextEnabled) {
       const normalized = nextEnabled !== false;
       quotaQueryEnabled = normalized;
@@ -2907,7 +2959,7 @@ export function createAccountsHub({
     },
     setTabActive(isActive) {
       tabActive = Boolean(isActive);
-      if (tabActive) {
+      if (tabActive && !antiBanMode) {
         void refresh({ silent: true });
       }
       syncPolling();

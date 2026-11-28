@@ -38,7 +38,7 @@ function loadRawFs() {
 
 const { fs, fsp } = loadRawFs();
 
-export const NATIVE_HUD_VERSION = '2.3.0';
+export const NATIVE_HUD_VERSION = '2.3.1';
 export const NATIVE_HUD_HEARTBEAT_TTL_MS = 14_000;
 export const HOST_WALLPAPER_STYLE_ID = 'agy-monitor-cdp-theme';
 
@@ -3187,13 +3187,36 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     };
   }
 
+  function isHostInjectBlockedByAntiBan(p) {
+    if (!p || typeof p !== 'object') return true;
+    if (typeof p.antiBanLevel === 'string' && p.antiBanLevel.trim()) {
+      const lvl = p.antiBanLevel.trim().toLowerCase();
+      return (
+        lvl === 'medium' ||
+        lvl === 'med' ||
+        lvl === 'balanced' ||
+        lvl === 'strict' ||
+        lvl === 'all' ||
+        lvl === 'max' ||
+        lvl === 'full'
+      );
+    }
+    if (typeof p.antiBanMode === 'boolean') {
+      return p.antiBanMode === true;
+    }
+    return true;
+  }
+
   const startupPrefs = readJsonSafe(USER_PREFS_FILE, {}) || {};
-  const startupProxy = resolveProxySpecInline(startupPrefs.proxy, true);
+  const startupAntiBan = isHostInjectBlockedByAntiBan(startupPrefs);
+  const startupProxy = startupAntiBan
+    ? resolveProxySpecInline({ enabled: false }, false)
+    : resolveProxySpecInline(startupPrefs.proxy, true);
   const STARTUP_PROXY_SPEC_KEY = startupProxy.specKey;
   let lastAppliedSessionProxyKey = STARTUP_PROXY_SPEC_KEY;
   let activeProxyAuth = { username: startupProxy.username || '', password: startupProxy.password || '' };
 
-  if (startupProxy.enabled && startupProxy.url) {
+  if (!startupAntiBan && startupProxy.enabled && startupProxy.url) {
     try {
       process.env.AGY_MONITOR_INJECTED_PROXY = startupProxy.url;
       process.env.HTTP_PROXY = startupProxy.url;
@@ -3217,7 +3240,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   try {
     electronMod = require('electron');
     const { app } = electronMod;
-    if (app && typeof app.isReady === 'function' && !app.isReady()) {
+    if (!startupAntiBan && app && typeof app.isReady === 'function' && !app.isReady()) {
       if (app.commandLine && !app.commandLine.hasSwitch('remote-debugging-port')) {
         app.commandLine.appendSwitch('remote-debugging-port', '0');
       }
@@ -3395,6 +3418,29 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     }
     const themes = readJsonSafe(THEMES_FILE, {}) || {};
     const prefs = readJsonSafe(USER_PREFS_FILE, {}) || {};
+    if (isHostInjectBlockedByAntiBan(prefs)) {
+      return {
+        installed: true,
+        antiBan: true,
+        wantNative: false,
+        payload: null,
+        hostThemeMode: 'backdrop',
+        wantNativeWallpaper: false,
+        wantHostI18n: false,
+        liveProxy: {
+          enabled: false,
+          url: '',
+          displayUrl: '',
+          chromiumServer: '',
+          username: '',
+          password: '',
+          bypassCsv: 'localhost,127.0.0.1,::1',
+          chromiumBypass: 'localhost;127.0.0.1;[::1]',
+          forceHttp1: false,
+          specKey: 'direct',
+        },
+      };
+    }
     const wantHostI18n = prefs.language !== 'en';
     const hudEnabled = themes.hudEnabled !== false;
     const mode = themes.hudInjectionMode || 'asar';
@@ -3509,7 +3555,10 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
         try {
           // 1. Native Shadow DOM Composer HUD
           if (!wantNative) {
-            await wc.executeJavaScript('try { window.__agyMonitorNativeHud && window.__agyMonitorNativeHud.dispose(); } catch {}', false).catch(() => {});
+            await wc.executeJavaScript(
+              '(() => { try { if (window.__agyMonitorNativeHud && typeof window.__agyMonitorNativeHud.dispose === "function") { window.__agyMonitorNativeHud.dispose(); } var nodes = document.querySelectorAll("#agy-monitor-native-hud, #agy-monitor-native-hud-portal, #agy-monitor-cdp-hud, #agy-monitor-cdp-hud-style, #agy-monitor-cdp-hud-popover, #agy-monitor-cdp-hud-guide"); for (var i = 0; i < nodes.length; i++) { var n = nodes[i]; if (n && typeof n.__agyDispose === "function") { try { n.__agyDispose(); } catch {} } if (n && n.parentNode) n.parentNode.removeChild(n); } try { delete window.__agyMonitorNativeHud; } catch {} } catch {} })()',
+              false,
+            ).catch(() => {});
           } else if (rendererSrc) {
             const expr =
               '(() => {' +
@@ -4146,12 +4195,21 @@ export function scheduleDeferredAsarApplySync(
     action = 'install',
     appVersion = '',
     installedVersion = '',
-    watchPid = process.pid,
+    watchPid = undefined,
   } = {},
 ) {
   const { jobPath, pidFile } = resolvePendingAsarPaths(paths);
   if (!jobPath || !targetPath || !Buffer.isBuffer(dataBuf) || dataBuf.length === 0) {
     return { ok: false, error: '延迟落盘参数不完整' };
+  }
+  let effectiveWatchPid = 0;
+  if (Number.isInteger(watchPid) && watchPid >= 0) {
+    effectiveWatchPid = watchPid;
+  } else {
+    const hb = readNativeHudHeartbeat(paths);
+    if (hb?.pid > 0 && isPidAlive(hb.pid)) {
+      effectiveWatchPid = hb.pid;
+    }
   }
   const stagedPath = `${targetPath}.agy_pending`;
   const tmpPath = `${targetPath}.agy_tmp.${process.pid}.${Date.now()}`;
@@ -4186,6 +4244,7 @@ export function scheduleDeferredAsarApplySync(
       targetPath,
       stagedPath,
       pidFile,
+      watchPid: effectiveWatchPid,
       pendingSha256,
       pendingSize: dataBuf.length,
       expectedTargetSize,
@@ -4216,8 +4275,8 @@ export function scheduleDeferredAsarApplySync(
     if (!workerPid && !skipSpawn && fs.existsSync(ASAR_APPLY_WORKER_PATH)) {
       const runtime = resolveDetachedNodeRuntime();
       const workerArgs = [ASAR_APPLY_WORKER_PATH, '--job', jobPath];
-      if (Number.isInteger(watchPid) && watchPid > 0) {
-        workerArgs.push('--watch-pid', String(watchPid));
+      if (effectiveWatchPid > 0) {
+        workerArgs.push('--watch-pid', String(effectiveWatchPid));
       }
       const child = spawn(runtime.execPath, workerArgs, {
         detached: true,
@@ -4583,12 +4642,14 @@ export async function installNativeHud(paths = {}, { force = false, liteMode, th
 
     if (!writeRes.ok) {
       if (writeRes.locked && paths?.pluginDataDir) {
+        const hostPid = before.heartbeat?.pid > 0 && isPidAlive(before.heartbeat.pid) ? before.heartbeat.pid : 0;
         const deferRes = scheduleDeferredAsarApplySync(paths, {
           targetPath: before.asarPath,
           dataBuf: newAsarBuf,
           action: 'install',
           appVersion,
           installedVersion: NATIVE_HUD_VERSION,
+          watchPid: hostPid,
         });
         const afterQueued = await inspectNativeHudState(paths);
         if (deferRes.ok) {
@@ -4676,11 +4737,13 @@ export async function restoreStockAsar(paths = {}) {
     asarInspectCache.delete(before.asarPath);
     if (!writeRes.ok) {
       if (writeRes.locked && paths?.pluginDataDir) {
+        const hostPid = before.heartbeat?.pid > 0 && isPidAlive(before.heartbeat.pid) ? before.heartbeat.pid : 0;
         const deferRes = scheduleDeferredAsarApplySync(paths, {
           targetPath: before.asarPath,
           dataBuf: cleanStockBuf,
           action: 'restore',
           appVersion,
+          watchPid: hostPid,
         });
         const afterQueued = await inspectNativeHudState(paths);
         if (deferRes.ok) {

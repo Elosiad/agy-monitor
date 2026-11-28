@@ -28,7 +28,23 @@ const USER_STATUS_RPC_PATH =
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 const DEFAULT_STATUSLINE_MAX_AGE_MS = 180_000;
+const MAX_STALE_FALLBACK_AGE_MS = 10 * 60_000;
 const STATUSLINE_BRIDGE_MARKER = 'agy_statusline_bridge.mjs';
+
+function hasExpiredResetWindow(summary, nowMs) {
+  if (!summary || !Array.isArray(summary.groups)) return false;
+  for (const g of summary.groups) {
+    if (!g) continue;
+    for (const b of [g.fiveHour, g.weekly]) {
+      if (!b || b.disabled || b.isFull) continue;
+      const rt = Number(b.resetTimeMs);
+      if (Number.isFinite(rt) && rt > 0 && rt <= nowMs) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Parse and validate `ANTIGRAVITY_LS_ADDRESS` strictly against loopback hosts.
@@ -791,6 +807,7 @@ export function createQuotaClient({
   fetcher = callRetrieveUserQuotaSummary,
   userStatusFetcher = undefined,
   isEnabled = null,
+  isPassiveOnly = null,
   now = () => Date.now(),
 } = {}) {
   const effectiveUserStatusFetcher =
@@ -812,6 +829,15 @@ export function createQuotaClient({
       return (await isEnabled()) !== false;
     } catch {
       return true;
+    }
+  }
+
+  async function checkPassiveOnly() {
+    if (typeof isPassiveOnly !== 'function') return false;
+    try {
+      return Boolean(await isPassiveOnly());
+    } catch {
+      return false;
     }
   }
 
@@ -847,12 +873,30 @@ export function createQuotaClient({
       }
     }
 
+    // Anti-Ban passive-only mode: accept official CLI statusLine callbacks above,
+    // but NEVER actively invoke local language_server RPCs or upstream probes.
+    if (await checkPassiveOnly()) {
+      lastSource = 'anti_ban_passive';
+      return {
+        ok: false,
+        passiveOnly: true,
+        available: false,
+        stale: false,
+        source: 'anti_ban_passive',
+        code: 'anti_ban_passive',
+        error: '防封模式已停用主动额度 RPC 查询（仅接收官方 CLI statusLine 被动同步）',
+        fetchedAtMs: currentNow,
+        groups: [],
+      };
+    }
+
     if (cached) {
       const age = currentNow - cached.fetchedAtMs;
-      if (!force && age >= 0 && age < ttlMs) {
+      const resetExpired = hasExpiredResetWindow(cached, currentNow);
+      if (!force && !resetExpired && age >= 0 && age < ttlMs) {
         return cached;
       }
-      if (force && currentNow - lastAttemptAtMs < minForceIntervalMs) {
+      if ((force || resetExpired) && currentNow - lastAttemptAtMs < minForceIntervalMs) {
         return cached;
       }
     }
@@ -908,13 +952,18 @@ export function createQuotaClient({
           typeof err?.message === 'string' && err.message.trim()
             ? err.message.trim().slice(0, 180)
             : '获取官方配额失败';
-        if (cached) {
+        const nowAfterErr = now();
+        const cachedAge = cached ? nowAfterErr - (Number(cached.fetchedAtMs) || 0) : Infinity;
+        if (cached && cachedAge >= 0 && cachedAge <= MAX_STALE_FALLBACK_AGE_MS && !hasExpiredResetWindow(cached, nowAfterErr)) {
           return {
             ...cached,
             stale: true,
             code,
             error: message,
           };
+        }
+        if (cached && (cachedAge > MAX_STALE_FALLBACK_AGE_MS || hasExpiredResetWindow(cached, nowAfterErr))) {
+          cached = null;
         }
         return {
           ok: false,
@@ -923,7 +972,7 @@ export function createQuotaClient({
           source: 'official_local_ls',
           code,
           error: message,
-          fetchedAtMs: now(),
+          fetchedAtMs: nowAfterErr,
           groups: [],
         };
       } finally {
@@ -955,17 +1004,34 @@ export function createQuotaClient({
     }
     const sl = inspectOfficialStatusLine(paths, now());
     const hasLocalLs = Boolean(parseLsAddress(env?.ANTIGRAVITY_LS_ADDRESS || '') && String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim());
+    const passiveOnly =
+      typeof opts?.passiveOnly === 'boolean' ? opts.passiveOnly : Boolean(opts?.antiBanMode);
+    const antiBanActive =
+      typeof opts?.antiBanMode === 'boolean' ? opts.antiBanMode : passiveOnly;
+    const antiBanLevel =
+      typeof opts?.antiBanLevel === 'string' && opts.antiBanLevel
+        ? opts.antiBanLevel
+        : passiveOnly
+          ? 'strict'
+          : antiBanActive
+            ? 'high'
+            : 'off';
     const activeSource = !resolvedEnabled
       ? 'disabled'
       : sl.fresh
         ? 'official_statusline'
-        : lastSource && lastSource !== 'disabled'
-          ? lastSource
-          : hasLocalLs
-            ? 'official_local_ls'
-            : 'none';
+        : passiveOnly
+          ? 'anti_ban_passive'
+          : lastSource && lastSource !== 'disabled'
+            ? lastSource
+            : hasLocalLs
+              ? 'official_local_ls'
+              : 'none';
     return {
       quotaQueryEnabled: Boolean(resolvedEnabled),
+      antiBanMode: antiBanActive,
+      antiBanLevel,
+      passiveOnly,
       activeSource,
       hasLocalLs,
       directCloudCodeBlocked: true,

@@ -21,7 +21,7 @@ import {
   listKnownModels,
   syncBoostRules,
 } from './backend/config_sync.mjs';
-import { normalizeBoostConfig } from './backend/boost_tools.mjs';
+import { inspectAuditTelemetry, normalizeBoostConfig } from './backend/boost_tools.mjs';
 import {
   inspectProxyRuntimeStatus,
   normalizeProxyBypass,
@@ -47,6 +47,11 @@ import {
   stageLiveHudAssets,
   stageLiveWallpaperCss,
 } from './backend/hud_injector.mjs';
+import {
+  createOwnerLsWatchdog,
+  createSidecarLeaderLease,
+  reapOrphanedLegacySidecars,
+} from './backend/sidecar_lifecycle.mjs';
 import { buildFrontendBundle } from './backend/bundle_builder.mjs';
 import {
   buildMasterySnapshot,
@@ -71,8 +76,11 @@ import { atomicWriteJson, resolvePaths } from './backend/paths.mjs';
 import { BUILTIN_PRESETS, estimateTokens } from './backend/presets_builtin.mjs';
 import { markRead, querySessionsHub, setFavorites } from './backend/sessions.mjs';
 import {
+  ANTI_BAN_LEVELS,
   BUILTIN_WALLPAPERS,
   createStorage,
+  getAntiBanPolicy,
+  normalizeAntiBanLevel,
   sanitizePublicMasteryConfig,
 } from './backend/storage.mjs';
 import {
@@ -625,13 +633,20 @@ async function readPinnedBubbleSessionIds(paths) {
   }
 }
 
-export function createHudTelemetryPublisher(paths, store, cdpBridge = null, quotaClient = null) {
+export function createHudTelemetryPublisher(
+  paths,
+  store,
+  cdpBridge = null,
+  quotaClient = null,
+  { isLeader = null } = {},
+) {
   let lastSig = '';
   let inFlight = false;
   let queued = false;
   let lastHostConvId = '';
   let lastHostConvAtMs = 0;
   let lastQuotaSnapshot = null;
+  let lastQuotaFetchedAtMs = 0;
   let lastSessionProgress = [];
   const progressCacheByConvId = new Map();
   let lastProgressCandidateIds = new Set();
@@ -713,9 +728,13 @@ export function createHudTelemetryPublisher(paths, store, cdpBridge = null, quot
       forceEmpty = false,
       activeSessionCount = null,
       unreadSessionCount = null,
+      forceWrite = false,
     } = {},
   ) => {
     if (!paths?.hudTelemetryFile || (!telemetry && !forceEmpty)) return Promise.resolve();
+    if (typeof isLeader === 'function' && !forceWrite && !isLeader()) {
+      return Promise.resolve();
+    }
     if (Array.isArray(sessionProgress)) {
       lastSessionProgress = sessionProgress;
     }
@@ -842,6 +861,7 @@ export function createHudTelemetryPublisher(paths, store, cdpBridge = null, quot
 
   const clearQuotaSummary = () => {
     lastQuotaSnapshot = null;
+    lastQuotaFetchedAtMs = 0;
     if (lastWrittenTelemetry) {
       return writePayload(lastWrittenTelemetry, lastWrittenOpts || {});
     }
@@ -862,6 +882,7 @@ export function createHudTelemetryPublisher(paths, store, cdpBridge = null, quot
       lastQuotaSnapshot.claudeWeekly !== compact.claudeWeekly ||
       lastQuotaSnapshot.claudeWeeklyResetMs !== compact.claudeWeeklyResetMs;
     lastQuotaSnapshot = compact;
+    lastQuotaFetchedAtMs = Number(summary?.fetchedAtMs) || Date.now();
     if (changed && lastWrittenTelemetry) {
       void writePayload(lastWrittenTelemetry, lastWrittenOpts || {});
     }
@@ -885,8 +906,9 @@ export function createHudTelemetryPublisher(paths, store, cdpBridge = null, quot
     return '';
   };
 
-  const refreshFromDb = async () => {
+  const refreshFromDb = async ({ forceWrite = false } = {}) => {
     if (!paths?.hudTelemetryFile) return;
+    if (typeof isLeader === 'function' && !forceWrite && !isLeader()) return;
     if (inFlight) {
       queued = true;
       return;
@@ -902,12 +924,24 @@ export function createHudTelemetryPublisher(paths, store, cdpBridge = null, quot
         quotaEnabled && quotaClient && typeof quotaClient.getQuotaSummary === 'function'
           ? await quotaClient.getQuotaSummary({ force: false }).catch(() => null)
           : null;
-      if (!quotaEnabled) {
+      if (!quotaEnabled || liveQuota?.passiveOnly || liveQuota?.disabled) {
         lastQuotaSnapshot = null;
+        lastQuotaFetchedAtMs = 0;
       } else {
         const compactQuota = extractCompactQuota(liveQuota);
         if (compactQuota) {
           lastQuotaSnapshot = compactQuota;
+          lastQuotaFetchedAtMs = Number(liveQuota?.fetchedAtMs) || Date.now();
+        } else if (liveQuota && liveQuota.ok === false && lastQuotaSnapshot) {
+          const nowMs = Date.now();
+          const resetExpired =
+            (lastQuotaSnapshot.gemini5hResetMs && lastQuotaSnapshot.gemini5hResetMs <= nowMs - 120_000) ||
+            (lastQuotaSnapshot.claude5hResetMs && lastQuotaSnapshot.claude5hResetMs <= nowMs - 120_000);
+          const tooOld = lastQuotaFetchedAtMs > 0 && nowMs - lastQuotaFetchedAtMs > 10 * 60_000;
+          if (resetExpired || tooOld) {
+            lastQuotaSnapshot = null;
+            lastQuotaFetchedAtMs = 0;
+          }
         }
       }
       const allSelectable = Array.isArray(sessionsHub?.allSelectable) ? sessionsHub.allSelectable : [];
@@ -1065,7 +1099,21 @@ export function createMonitorHandlers({
       return true;
     }
   };
-  const quota = quotaClient || createQuotaClient({ paths: resolvedPaths, isEnabled: isQuotaEnabledFn });
+  const getAntiBanPolicyFn = async () => {
+    try {
+      const p = await store.getPrefs();
+      return getAntiBanPolicy(p);
+    } catch {
+      return getAntiBanPolicy('off');
+    }
+  };
+  const quota =
+    quotaClient ||
+    createQuotaClient({
+      paths: resolvedPaths,
+      isEnabled: isQuotaEnabledFn,
+      isPassiveOnly: async () => (await getAntiBanPolicyFn()).blockActiveQuotaRpc,
+    });
   const hud = hudPublisher || createHudTelemetryPublisher(resolvedPaths, store, cdp, quota);
   const accounts =
     accountManager ||
@@ -1074,6 +1122,7 @@ export function createMonitorHandlers({
       storage: store,
       quotaClient: quota,
       isQuotaQueryEnabled: isQuotaEnabledFn,
+      isAntiBanEnabled: async () => (await getAntiBanPolicyFn()).blockAccounts,
       sidecarBridge,
       getRunningConversations: async () => {
         const hub = await querySessionsHub(resolvedPaths.summariesDbPath, store, {});
@@ -1204,6 +1253,33 @@ export function createMonitorHandlers({
         });
       } catch {
         return errorResponse(ResponseCtor, 404, '未找到图标资源');
+      }
+    }
+
+    if (kind === 'boost') {
+      const BOOST_ASSET_ALLOWLIST = {
+        'ttft-benchmark': { file: 'boost_ttft_benchmark.jpg', mime: 'image/jpeg' },
+      };
+      const spec = BOOST_ASSET_ALLOWLIST[id];
+      if (!spec) {
+        return errorResponse(ResponseCtor, 404, '未找到增强说明图片');
+      }
+      const boostAssetPath = resolveSafeAssetPath(resolvedPaths.assetsDir, spec.file);
+      if (!boostAssetPath) {
+        return errorResponse(ResponseCtor, 403, '非法资源路径');
+      }
+      try {
+        const buf = await fs.readFile(boostAssetPath);
+        return makeResponse(ResponseCtor, buf, {
+          status: 200,
+          contentType: spec.mime,
+          headers: {
+            'Cache-Control': 'public, max-age=3600',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      } catch {
+        return errorResponse(ResponseCtor, 404, '未找到增强说明图片');
       }
     }
 
@@ -1454,6 +1530,7 @@ export function createMonitorHandlers({
   });
 
   register('GET', '/api/quota', async (data = {}) => {
+    const prefs = await store.getPrefs().catch(() => ({}));
     const enabled = await isQuotaEnabledFn();
     if (!enabled) {
       return {
@@ -1470,15 +1547,279 @@ export function createMonitorHandlers({
     }
     const force = data.force === '1' || data.force === 'true' || data.force === true;
     const summary = await quota.getQuotaSummary({ force });
-    if (summary?.ok && !summary.disabled && Array.isArray(summary.groups) && summary.groups.length > 0) {
+    if (
+      summary?.ok &&
+      !summary.disabled &&
+      Array.isArray(summary.groups) &&
+      summary.groups.length > 0
+    ) {
       hud.setQuotaSummary?.(summary);
-      void accounts.syncActiveAccountQuotaFromLive(summary).catch(() => {});
+      if (!getAntiBanPolicy(prefs).blockAccounts) {
+        void accounts.syncActiveAccountQuotaFromLive(summary).catch(() => {});
+      }
     }
     return summary;
   });
 
+  const ANTI_BAN_LEVEL_LABELS = {
+    off: '关闭',
+    high: '仅禁高危',
+    medium: '禁中高危',
+    strict: '极致防封',
+  };
+
+  const antiBanBlock = (featureLabel, policy = null) => {
+    const level = policy?.level || 'strict';
+    const levelLabel = ANTI_BAN_LEVEL_LABELS[level] || '防护中';
+    return errorResponse(
+      ResponseCtor,
+      403,
+      `防封模式（${levelLabel}）已禁止${featureLabel}（可在「其他」页调低风险级别或关闭）`,
+      { blockedByAntiBan: true, antiBanLevel: level },
+    );
+  };
+
+  register('POST', '/api/preferences/anti-ban', async (data = {}) => {
+    let nextLevel = 'off';
+    const rawLevel = data.level !== undefined ? data.level : data.antiBanLevel;
+    if (typeof rawLevel === 'string' && rawLevel.trim()) {
+      const cleaned = rawLevel.trim().toLowerCase();
+      if (!ANTI_BAN_LEVELS.includes(cleaned)) {
+        return errorResponse(ResponseCtor, 400, '不支持的防封风险级别，仅支持 off / high / medium / strict');
+      }
+      nextLevel = cleaned;
+    } else {
+      const rawEnabled = data.enabled !== undefined ? data.enabled : data.antiBanMode;
+      const enabled = rawEnabled === true || rawEnabled === 'true' || rawEnabled === 1;
+      nextLevel = enabled ? 'strict' : 'off';
+    }
+
+    const policy = getAntiBanPolicy(nextLevel);
+    const curPrefs = await store.getPrefs();
+    const prevLevel = normalizeAntiBanLevel(
+      curPrefs.antiBanLevel,
+      typeof curPrefs.antiBanMode === 'boolean' ? curPrefs.antiBanMode : undefined,
+    );
+    const curProxy = normalizeProxyConfig(curPrefs.proxy);
+    const curThemes = await store.getThemes();
+    const curAccountsInfo = await accounts.listAccounts?.().catch(() => null);
+    const curAutoSwitchEnabled = Boolean(curAccountsInfo?.settings?.autoSwitchEnabled);
+
+    const nextProfiles = { ...(curPrefs.antiBanProfiles || {}) };
+    if (prevLevel !== policy.level) {
+      nextProfiles[prevLevel] = {
+        proxyEnabled: Boolean(curProxy.enabled),
+        hostThemeMode: curThemes.hostThemeMode,
+        hudInjectionMode: curThemes.hudInjectionMode,
+        hudAutoReinject: Boolean(curThemes.hudAutoReinject),
+        backdropEnabled: Boolean(curThemes.backdropEnabled),
+        hudEnabled: curThemes.hudEnabled !== false,
+        quotaQueryEnabled: curPrefs.quotaQueryEnabled !== false,
+        language: curPrefs.language,
+        accountsAutoSwitchEnabled: curAutoSwitchEnabled,
+        savedAtMs: Date.now(),
+      };
+    }
+    const savedTargetProfile =
+      prevLevel !== policy.level && nextProfiles[policy.level] && typeof nextProfiles[policy.level] === 'object'
+        ? nextProfiles[policy.level]
+        : null;
+
+    const prefsPatch = {
+      antiBanLevel: policy.level,
+      antiBanMode: policy.enabled,
+      antiBanProfiles: nextProfiles,
+    };
+    if (policy.blockProxy) {
+      prefsPatch.proxy = { ...curProxy, enabled: false };
+    } else if (typeof savedTargetProfile?.proxyEnabled === 'boolean') {
+      prefsPatch.proxy = { ...curProxy, enabled: savedTargetProfile.proxyEnabled };
+    }
+    if (typeof savedTargetProfile?.quotaQueryEnabled === 'boolean') {
+      prefsPatch.quotaQueryEnabled = savedTargetProfile.quotaQueryEnabled;
+    }
+    if (!policy.blockHostInject && (savedTargetProfile?.language === 'zh-CN' || savedTargetProfile?.language === 'en')) {
+      prefsPatch.language = savedTargetProfile.language;
+    }
+    const updatedPrefs = await store.updatePrefs(prefsPatch);
+
+    let themes = curThemes;
+    const themePatch = {};
+    if (savedTargetProfile) {
+      if (typeof savedTargetProfile.backdropEnabled === 'boolean') {
+        themePatch.backdropEnabled = savedTargetProfile.backdropEnabled;
+      }
+      if (typeof savedTargetProfile.hudEnabled === 'boolean') {
+        themePatch.hudEnabled = savedTargetProfile.hudEnabled;
+      }
+      if (!policy.blockHostInject) {
+        if (
+          savedTargetProfile.hostThemeMode === 'inject' ||
+          savedTargetProfile.hostThemeMode === 'cdp' ||
+          savedTargetProfile.hostThemeMode === 'backdrop'
+        ) {
+          themePatch.hostThemeMode = savedTargetProfile.hostThemeMode;
+        }
+        if (
+          savedTargetProfile.hudInjectionMode === 'asar' ||
+          savedTargetProfile.hudInjectionMode === 'cdp' ||
+          savedTargetProfile.hudInjectionMode === 'uia'
+        ) {
+          themePatch.hudInjectionMode = savedTargetProfile.hudInjectionMode;
+        }
+        if (typeof savedTargetProfile.hudAutoReinject === 'boolean') {
+          themePatch.hudAutoReinject = savedTargetProfile.hudAutoReinject;
+        }
+      }
+    }
+    if (policy.blockHostInject) {
+      const candidateHostMode = themePatch.hostThemeMode ?? themes.hostThemeMode;
+      const candidateHudMode = themePatch.hudInjectionMode ?? themes.hudInjectionMode;
+      themePatch.hudAutoReinject = false;
+      if (candidateHostMode === 'inject' || candidateHostMode === 'cdp' || !candidateHostMode) {
+        themePatch.hostThemeMode = 'backdrop';
+      }
+      if (candidateHudMode === 'asar' || candidateHudMode === 'cdp' || !candidateHudMode) {
+        themePatch.hudInjectionMode = 'uia';
+      }
+    }
+    if (Object.keys(themePatch).length > 0) {
+      themes = await store.saveThemes(themePatch);
+    }
+
+    let asarRestore = null;
+    let asarInstall = null;
+    if (policy.blockActiveQuotaRpc || updatedPrefs.quotaQueryEnabled === false) {
+      quota.clearCache?.();
+      await hud.clearQuotaSummary?.();
+    }
+    if (policy.blockAccounts) {
+      await accounts.updateAccountSettings?.({ autoSwitchEnabled: false }).catch(() => {});
+      await accounts.stopOauthWatch?.().catch(() => {});
+      await accounts.cancelDirectBrowserOauth?.().catch(() => {});
+    } else if (typeof savedTargetProfile?.accountsAutoSwitchEnabled === 'boolean') {
+      await accounts
+        .updateAccountSettings?.({ autoSwitchEnabled: savedTargetProfile.accountsAutoSwitchEnabled })
+        .catch(() => {});
+    }
+
+    const liteMode = Boolean(updatedPrefs.liteMode);
+    const themesWithLite = { ...themes, liteMode };
+    if (policy.blockHostInject) {
+      await stageLiveWallpaperCss(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
+      await cdp
+        .sync(themesWithLite, { hostLanguage: 'en', liteMode, antiBanBlockHostInject: true })
+        .catch(() => {});
+      asarRestore = await restoreStockAsar(resolvedPaths).catch((err) => ({
+        ok: false,
+        error: err?.message || '还原 app.asar 失败',
+      }));
+      await hud.refreshFromDb?.({ forceWrite: true }).catch(() => {});
+      const bdStatus = await getBackdropStatus(resolvedPaths, themes).catch(() => null);
+      if (bdStatus?.canAutoLaunch && bdStatus?.compiled) {
+        await controlBackdropCompanion(resolvedPaths, themes, 'sync').catch(() => null);
+      }
+    } else {
+      const restoredProxy = normalizeProxyConfig(updatedPrefs.proxy);
+      const wantsNativeAsar = Boolean(
+        savedTargetProfile &&
+          (themes.hostThemeMode === 'inject' ||
+            themes.hudInjectionMode === 'asar' ||
+            restoredProxy.enabled),
+      );
+      const wantsCdpOrNative = Boolean(
+        savedTargetProfile &&
+          (themes.hostThemeMode === 'inject' ||
+            themes.hostThemeMode === 'cdp' ||
+            themes.hudInjectionMode === 'asar' ||
+            themes.hudInjectionMode === 'cdp'),
+      );
+      if (savedTargetProfile) {
+        const stageFn = hudInjectorModule?.stageLiveHudAssets || stageLiveHudAssets;
+        await stageFn(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
+      }
+      if (wantsNativeAsar) {
+        asarInstall = await installNativeHud(resolvedPaths, { liteMode, themes: themesWithLite }).catch((err) => ({
+          ok: false,
+          error: err?.message || '恢复 app.asar 补丁失败',
+        }));
+      }
+      if (wantsCdpOrNative) {
+        await cdp
+          .sync(themesWithLite, { hostLanguage: updatedPrefs.language, liteMode })
+          .catch(() => {});
+      }
+      if (savedTargetProfile || policy.blockActiveQuotaRpc) {
+        await hud.refreshFromDb?.({ forceWrite: true }).catch(() => {});
+      }
+      if (savedTargetProfile) {
+        const bdStatus = await getBackdropStatus(resolvedPaths, themes).catch(() => null);
+        if (bdStatus?.canAutoLaunch && bdStatus?.compiled) {
+          await controlBackdropCompanion(resolvedPaths, themes, 'sync').catch(() => null);
+        }
+      }
+    }
+
+    const nativeHud =
+      asarRestore?.status ||
+      asarInstall?.status ||
+      (await inspectNativeHudState(resolvedPaths).catch(() => null));
+    const quotaQueryEnabled = updatedPrefs.quotaQueryEnabled !== false;
+    const quotaCompliance =
+      typeof quota.getComplianceStatus === 'function'
+        ? quota.getComplianceStatus({
+            enabled: quotaQueryEnabled,
+            antiBanMode: policy.enabled,
+            antiBanLevel: policy.level,
+            passiveOnly: policy.blockActiveQuotaRpc,
+          })
+        : {
+            quotaQueryEnabled,
+            antiBanMode: policy.enabled,
+            antiBanLevel: policy.level,
+            passiveOnly: policy.blockActiveQuotaRpc,
+            activeSource: policy.blockActiveQuotaRpc
+              ? 'anti_ban_passive'
+              : quotaQueryEnabled
+                ? 'official_local_ls'
+                : 'disabled',
+            directCloudCodeBlocked: true,
+            statusLine: inspectOfficialStatusLine(resolvedPaths),
+          };
+    const proxy = normalizeProxyConfig(updatedPrefs.proxy);
+    const proxyStatus = inspectProxyRuntimeStatus(
+      proxy,
+      nativeHud?.heartbeat || readNativeHudHeartbeat(resolvedPaths),
+      { fresh: true, asarState: nativeHud?.state || '' },
+    );
+
+    return {
+      ok: true,
+      antiBanMode: policy.enabled,
+      antiBanLevel: policy.level,
+      antiBanPolicy: policy,
+      restoredProfile: Boolean(savedTargetProfile),
+      language: updatedPrefs.language,
+      quotaQueryEnabled,
+      quotaCompliance,
+      proxy,
+      proxyStatus,
+      themeState: {
+        ...themes,
+        hostThemeSynced: false,
+      },
+      nativeHud,
+      asarRestore,
+      asarInstall,
+    };
+  });
+
   register('POST', '/api/preferences/quota-query', async (data = {}) => {
     const enabled = data.enabled !== false;
+    const policy = await getAntiBanPolicyFn();
+    if (enabled && policy.blockActiveQuotaRpc) {
+      return antiBanBlock('主动额度 RPC 查询', policy);
+    }
     const updatedPrefs = await store.updatePrefs({ quotaQueryEnabled: enabled });
     if (!enabled) {
       quota.clearCache?.();
@@ -1530,11 +1871,13 @@ export function createMonitorHandlers({
         batchOps: data.all,
         compactOutput: data.all,
         outlineFirst: data.all,
+        ttftBoost: data.all,
+        auditSaver: data.all,
       };
     } else {
       const src = data.boost && typeof data.boost === 'object' ? data.boost : data;
       patch = { ...normalizeBoostConfig(current.boost) };
-      for (const k of ['batchOps', 'compactOutput', 'outlineFirst']) {
+      for (const k of ['batchOps', 'compactOutput', 'outlineFirst', 'ttftBoost', 'auditSaver']) {
         if (typeof src[k] === 'boolean') {
           patch[k] = src[k];
         }
@@ -1553,10 +1896,25 @@ export function createMonitorHandlers({
     };
   });
 
+  register('GET', '/api/boost/audit-status', async () => {
+    const pluginsRoot = resolvedPaths.geminiConfigDir
+      ? path.join(resolvedPaths.geminiConfigDir, 'plugins')
+      : undefined;
+    return inspectAuditTelemetry({
+      lsLogPath: resolvedPaths.lsLogPath,
+      pluginsRoot,
+    });
+  });
+
   register('POST', '/api/preferences/proxy', async (data = {}) => {
     const current = await store.getPrefs();
     const curProxy = normalizeProxyConfig(current.proxy);
     const src = data.proxy && typeof data.proxy === 'object' ? data.proxy : data;
+    const requestedEnabled = typeof src.enabled === 'boolean' ? src.enabled : curProxy.enabled;
+    const proxyPolicy = getAntiBanPolicy(current);
+    if (proxyPolicy.blockProxy && requestedEnabled !== false) {
+      return antiBanBlock('免 TUN 独立代理注入', proxyPolicy);
+    }
 
     let nextUrl = curProxy.url;
     if (src.url !== undefined) {
@@ -1616,6 +1974,10 @@ export function createMonitorHandlers({
   });
 
   register('POST', '/api/proxy/test', async (data = {}) => {
+    const proxyPolicy = await getAntiBanPolicyFn();
+    if (proxyPolicy.blockProxy) {
+      return antiBanBlock('独立代理测速', proxyPolicy);
+    }
     const rawUrl = typeof data.url === 'string' ? data.url.trim() : '';
     let targetUrl = '';
     if (rawUrl) {
@@ -1733,12 +2095,27 @@ export function createMonitorHandlers({
     const seedsPreview = buildHostThemeSeedsPreview(themes.colors);
 
     const quotaQueryEnabled = prefs.quotaQueryEnabled !== false;
+    const antiBanPolicy = getAntiBanPolicy(prefs);
+    const antiBanMode = antiBanPolicy.enabled;
+    const antiBanLevel = antiBanPolicy.level;
     const quotaCompliance =
       typeof quota.getComplianceStatus === 'function'
-        ? quota.getComplianceStatus({ enabled: quotaQueryEnabled })
+        ? quota.getComplianceStatus({
+            enabled: quotaQueryEnabled,
+            antiBanMode,
+            antiBanLevel,
+            passiveOnly: antiBanPolicy.blockActiveQuotaRpc,
+          })
         : {
             quotaQueryEnabled,
-            activeSource: quotaQueryEnabled ? 'official_local_ls' : 'disabled',
+            antiBanMode,
+            antiBanLevel,
+            passiveOnly: antiBanPolicy.blockActiveQuotaRpc,
+            activeSource: antiBanPolicy.blockActiveQuotaRpc
+              ? 'anti_ban_passive'
+              : quotaQueryEnabled
+                ? 'official_local_ls'
+                : 'disabled',
             directCloudCodeBlocked: true,
             statusLine: inspectOfficialStatusLine(resolvedPaths),
           };
@@ -1755,6 +2132,9 @@ export function createMonitorHandlers({
       windowCap: prefs.windowCap,
       activePromptId: prefs.activePromptId,
       quotaQueryEnabled,
+      antiBanMode,
+      antiBanLevel,
+      antiBanPolicy,
       liteMode: Boolean(prefs.liteMode),
       boost: normalizeBoostConfig(prefs.boost),
       proxy,
@@ -2275,11 +2655,12 @@ export function createMonitorHandlers({
     const liteMode = Boolean(prefs.liteMode);
     const themesWithLite = { ...themes, liteMode };
     const wantCdp =
-      themes.hostThemeMode === 'cdp' ||
-      ((themes.hostThemeMode === 'inject' || !themes.hostThemeMode) &&
-        Boolean(themes.backdropEnabled && themes.activeWallpaperId) &&
-        !nativeHud.heartbeat?.wallpaperAlive) ||
-      (themes.hudEnabled !== false && themes.hudInjectionMode !== 'uia');
+      !getAntiBanPolicy(prefs).blockHostInject &&
+      (themes.hostThemeMode === 'cdp' ||
+        ((themes.hostThemeMode === 'inject' || !themes.hostThemeMode) &&
+          Boolean(themes.backdropEnabled && themes.activeWallpaperId) &&
+          !nativeHud.heartbeat?.wallpaperAlive) ||
+        (themes.hudEnabled !== false && themes.hudInjectionMode !== 'uia'));
     const cdpStatus = wantCdp
       ? await cdp.sync(themesWithLite, { hostLanguage: prefs.language, liteMode })
       : cdp.getStatus(themesWithLite);
@@ -2321,6 +2702,18 @@ export function createMonitorHandlers({
     }
     if (typeof data.hudAutoReinject === 'boolean') {
       patch.hudAutoReinject = data.hudAutoReinject;
+    }
+    const hostPolicy = await getAntiBanPolicyFn();
+    if (
+      action !== 'restore' &&
+      action !== 'status' &&
+      hostPolicy.blockHostInject &&
+      (action === 'install' ||
+        patch.hudInjectionMode === 'asar' ||
+        patch.hudInjectionMode === 'cdp' ||
+        patch.hudAutoReinject === true)
+    ) {
+      return antiBanBlock('app.asar / CDP 状态栏宿主注入', hostPolicy);
     }
     if (action === 'install') {
       patch.hudEnabled = true;
@@ -2447,6 +2840,20 @@ export function createMonitorHandlers({
       patch.hostBlendPct = data.hostBlendPct;
     }
 
+    const hostPolicy = await getAntiBanPolicyFn();
+    if (
+      hostPolicy.blockHostInject &&
+      (action === 'inject_sync' ||
+        action === 'cdp_sync' ||
+        patch.hostThemeMode === 'inject' ||
+        patch.hostThemeMode === 'cdp' ||
+        patch.hudInjectionMode === 'asar' ||
+        patch.hudInjectionMode === 'cdp' ||
+        patch.hudAutoReinject === true)
+    ) {
+      return antiBanBlock('原生 / CDP 整机宿主注入', hostPolicy);
+    }
+
     const [themes, prefs] = await Promise.all([
       Object.keys(patch).length > 0 ? store.saveThemes(patch) : store.getThemes(),
       store.getPrefs(),
@@ -2501,7 +2908,19 @@ export function createMonitorHandlers({
   });
 
   register('POST', '/api/theme/save', async (data = {}) => {
-    const incomingState = data.themeState && typeof data.themeState === 'object' ? data.themeState : {};
+    const rawIncoming = data.themeState && typeof data.themeState === 'object' ? data.themeState : {};
+    const incomingState = { ...rawIncoming };
+    if ((await getAntiBanPolicyFn()).blockHostInject) {
+      if (incomingState.hostThemeMode === 'inject' || incomingState.hostThemeMode === 'cdp') {
+        incomingState.hostThemeMode = 'backdrop';
+      }
+      if (incomingState.hudInjectionMode === 'asar' || incomingState.hudInjectionMode === 'cdp') {
+        incomingState.hudInjectionMode = 'uia';
+      }
+      if (incomingState.hudAutoReinject === true) {
+        incomingState.hudAutoReinject = false;
+      }
+    }
     const saveAsName =
       typeof data.saveAsNewPaletteName === 'string' ? data.saveAsNewPaletteName.trim() : '';
 
@@ -2635,6 +3054,10 @@ export function createMonitorHandlers({
   });
 
   register('POST', '/api/language', async (data = {}) => {
+    const hostPolicy = await getAntiBanPolicyFn();
+    if (hostPolicy.blockHostInject) {
+      return antiBanBlock('主窗口 DOM 汉化注入', hostPolicy);
+    }
     const language = typeof data.language === 'string' ? data.language.trim() : '';
     if (!VALID_LANGUAGES.has(language)) {
       return errorResponse(ResponseCtor, 400, '不支持的语言代码，仅支持 zh-CN 或 en');
@@ -2689,6 +3112,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/settings', async (data = {}) => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts && data.autoSwitchEnabled === true) {
+        return antiBanBlock('多账号自动切号', accPolicy);
+      }
       const result = await accounts.updateAccountSettings(data);
       if (!result.ok) {
         return errorResponse(ResponseCtor, result.status || 400, result.error || '保存账号设置失败');
@@ -2701,6 +3128,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/capture', async (data = {}) => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('多账号凭据捕获', accPolicy);
+      }
       const result = await accounts.captureCurrentAccount({
         remark: typeof data.remark === 'string' ? data.remark : '',
         group: typeof data.group === 'string' ? data.group : '',
@@ -2717,6 +3148,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/oauth-add', async () => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('多账号 OAuth 监听', accPolicy);
+      }
       const result = await accounts.startOauthWatch();
       if (!result.ok) {
         return errorResponse(ResponseCtor, result.status || 400, result.error || '开启 OAuth 新号监听失败');
@@ -2737,6 +3172,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/oauth-direct/start', async (data = {}) => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('第三方提取 OAuth 浏览器直连授权', accPolicy);
+      }
       const remark = typeof data.remark === 'string' ? data.remark : '';
       const group = typeof data.group === 'string' ? data.group : '';
       const result = await accounts.startDirectBrowserOauth({ remark, group });
@@ -2767,6 +3206,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/import', async (data = {}) => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('多账号凭据导入', accPolicy);
+      }
       const result = await accounts.importAccounts({
         rawInput: data.rawInput ?? data.text ?? data.payload ?? '',
         email: typeof data.email === 'string' ? data.email : '',
@@ -2859,6 +3302,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/export', async (data = {}) => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('多账号凭据导出', accPolicy);
+      }
       const result = await accounts.exportAccountJson(data.accountId);
       if (!result.ok) {
         return errorResponse(ResponseCtor, result.status || 400, result.error || '导出账号 JSON 失败');
@@ -2875,6 +3322,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/refresh-quota', async (data = {}) => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('账号主动额度刷新', accPolicy);
+      }
       const result = await accounts.refreshAccountQuota(data.accountId);
       if (!result.ok) {
         return errorResponse(ResponseCtor, result.status || 400, result.error || '刷新账号额度失败', {
@@ -2890,6 +3341,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/renew-at', async (data = {}) => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('OAuth Access Token 续签', accPolicy);
+      }
       const result = await accounts.renewAccountAccessToken(data.accountId, {
         forceRefresh: data.forceRefresh !== false,
       });
@@ -2932,6 +3387,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/switch', async (data = {}) => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('多账号切换与系统凭据写入', accPolicy);
+      }
       const result = await accounts.switchAccount({
         accountId: data.accountId,
         autoResume: data.autoResume !== false,
@@ -2948,6 +3407,10 @@ export function createMonitorHandlers({
 
   register('POST', '/api/accounts/rollback', async () => {
     try {
+      const accPolicy = await getAntiBanPolicyFn();
+      if (accPolicy.blockAccounts) {
+        return antiBanBlock('凭据备份回滚写入', accPolicy);
+      }
       const result = await accounts.rollbackLatestBackup();
       if (!result.ok) {
         return errorResponse(ResponseCtor, result.status || 400, result.error || '回滚备份失败');
@@ -3161,11 +3624,28 @@ export async function startSidecarServer({
   pathsOverrides = {},
   scanIntervalMs = 2000,
   skipWorker = false,
+  disableLifecycleGuards = false,
 } = {}) {
   const { SidecarApp, Response } = await loadSidecarSdk();
   const app = new SidecarApp();
   const paths = resolvePaths(pathsOverrides);
   const storage = createStorage(paths);
+  const leaseFile =
+    !skipWorker && !disableLifecycleGuards && paths?.pluginDataDir
+      ? path.join(paths.pluginDataDir, 'sidecar_leader.json')
+      : '';
+  let onLeaderTransition = null;
+  const leaderLease = createSidecarLeaderLease({
+    leaseFile,
+    pid: process.pid,
+    lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS || '',
+    onLeadershipChange: (becameLeader) => {
+      onLeaderTransition?.(becameLeader);
+    },
+  });
+  if (leaseFile) {
+    leaderLease.start();
+  }
   const isQuotaEnabledFn = async () => {
     try {
       const prefs = await storage.getPrefs();
@@ -3174,14 +3654,30 @@ export async function startSidecarServer({
       return true;
     }
   };
-  const sharedQuotaClient = createQuotaClient({ paths, isEnabled: isQuotaEnabledFn });
+  const getServerAntiBanPolicyFn = async () => {
+    try {
+      const prefs = await storage.getPrefs();
+      return getAntiBanPolicy(prefs);
+    } catch {
+      return getAntiBanPolicy('off');
+    }
+  };
+  const sharedQuotaClient = createQuotaClient({
+    paths,
+    isEnabled: isQuotaEnabledFn,
+    isPassiveOnly: async () => (await getServerAntiBanPolicyFn()).blockActiveQuotaRpc,
+  });
   let hudPublisher = null;
   const cdpBridge = createCdpThemeBridge(paths, {
     onHudStateChange() {
-      void hudPublisher?.refreshFromDb?.();
+      if (leaderLease.isLeader()) {
+        void hudPublisher?.refreshFromDb?.();
+      }
     },
   });
-  hudPublisher = createHudTelemetryPublisher(paths, storage, cdpBridge, sharedQuotaClient);
+  hudPublisher = createHudTelemetryPublisher(paths, storage, cdpBridge, sharedQuotaClient, {
+    isLeader: () => leaderLease.isLeader(),
+  });
 
   let latestWorkerEtag = '';
   const worker = skipWorker
@@ -3205,6 +3701,7 @@ export async function startSidecarServer({
     storage,
     quotaClient: sharedQuotaClient,
     isQuotaQueryEnabled: isQuotaEnabledFn,
+    isAntiBanEnabled: async () => (await getServerAntiBanPolicyFn()).blockAccounts,
     sidecarBridge: sidecarBridgeObj,
     getRunningConversations: async () => {
       const hub = await querySessionsHub(paths.summariesDbPath, storage, {});
@@ -3303,10 +3800,26 @@ export async function startSidecarServer({
   let lastAsarLockRetryMs = 0;
 
   const ensureNativeHudHealthy = async () => {
+    if (!leaderLease.isLeader()) return;
     if (nativeHudWatchdogBusy) return;
     nativeHudWatchdogBusy = true;
     try {
       const [themes, prefs] = await Promise.all([storage.getThemes(), storage.getPrefs()]);
+      if (getAntiBanPolicy(prefs).blockHostInject) {
+        await cdpBridge.sync(themes, { antiBanBlockHostInject: true }).catch(() => {});
+        await stageLiveWallpaperCss(paths, { ...themes, hostThemeMode: 'backdrop' }).catch(() => {});
+        const st = await inspectNativeHudState(paths).catch(() => null);
+        if (
+          st &&
+          st.supported &&
+          st.asarExists &&
+          st.state !== 'stock' &&
+          (!st.pendingApply || !st.pendingApply.workerAlive || st.pendingApply.action !== 'restore')
+        ) {
+          await restoreStockAsar(paths).catch(() => {});
+        }
+        return;
+      }
       const liteMode = Boolean(prefs.liteMode);
       const themesWithLite = { ...themes, liteMode };
       const hudEnabled = themes.hudEnabled !== false;
@@ -3359,6 +3872,7 @@ export async function startSidecarServer({
   };
 
   const ensureCompanionHealthy = async () => {
+    if (!leaderLease.isLeader()) return;
     if (companionWatchdogBusy) return;
     companionWatchdogBusy = true;
     try {
@@ -3401,69 +3915,121 @@ export async function startSidecarServer({
     }
   };
 
-  if (!skipWorker && startupHostEnv.hasWindowsHost) {
-    void (async () => {
-      try {
-        await ensureBackdropAssets(paths);
-        await ensureAccountTool(paths).catch(() => {});
-        const [themes, prefs] = await Promise.all([storage.getThemes(), storage.getPrefs()]);
-        const liteMode = Boolean(prefs.liteMode);
-        const themesWithLite = { ...themes, liteMode };
-        await ensureCdpLauncher(paths, themes.cdpPort);
-        await ensureNativeHudHealthy();
-        await cdpBridge.sync(themesWithLite, { hostLanguage: prefs.language, liteMode, probeForLang: true });
-        await hudPublisher.refreshFromDb();
-        await ensureCompanionHealthy();
-      } catch {
-        // Non-fatal backdrop companion prep error
+  const runLeaderStartupSync = async () => {
+    if (!leaderLease.isLeader()) return;
+    try {
+      if (!disableLifecycleGuards && process.platform === 'win32') {
+        await reapOrphanedLegacySidecars().catch(() => {});
       }
-    })();
+      await ensureBackdropAssets(paths);
+      await ensureAccountTool(paths).catch(() => {});
+      const [themes, prefs] = await Promise.all([storage.getThemes(), storage.getPrefs()]);
+      const liteMode = Boolean(prefs.liteMode);
+      const themesWithLite = { ...themes, liteMode };
+      const abPolicy = getAntiBanPolicy(prefs);
+      if (!abPolicy.blockHostInject) {
+        await ensureCdpLauncher(paths, themes.cdpPort);
+      }
+      await ensureNativeHudHealthy();
+      if (!abPolicy.blockHostInject) {
+        await cdpBridge.sync(themesWithLite, { hostLanguage: prefs.language, liteMode, probeForLang: true });
+      }
+      await hudPublisher.refreshFromDb();
+      await ensureCompanionHealthy();
+    } catch {
+      // Non-fatal backdrop companion prep error
+    }
+  };
 
-    sharedAccountManager.startLifecycleWatcher({ intervalMs: 5000 });
-    sharedMemoryManager.startAutoGuard();
+  onLeaderTransition = (becameLeader) => {
+    if (!startupHostEnv.hasWindowsHost || skipWorker) return;
+    if (becameLeader) {
+      sharedAccountManager.startLifecycleWatcher({ intervalMs: 5000 });
+      sharedMemoryManager.startAutoGuard();
+      void runLeaderStartupSync();
+    } else {
+      sharedAccountManager.stopLifecycleWatcher();
+      sharedMemoryManager.stopAutoGuard();
+      void storage
+        .getThemes()
+        .then((themes) => cdpBridge.sync(themes, { antiBanBlockHostInject: true }))
+        .catch(() => {});
+    }
+  };
+
+  if (!skipWorker && startupHostEnv.hasWindowsHost) {
+    if (leaderLease.isLeader()) {
+      void runLeaderStartupSync();
+      sharedAccountManager.startLifecycleWatcher({ intervalMs: 5000 });
+      sharedMemoryManager.startAutoGuard();
+    }
 
     companionWatchdogTimer = setInterval(() => {
+      if (!leaderLease.isLeader()) return;
       void ensureNativeHudHealthy();
       void ensureCompanionHealthy();
     }, 30_000);
     companionWatchdogTimer.unref?.();
   }
 
+  let shutdownPromise = null;
+  let ownerLsWatchdog = null;
+
   const shutdown = async () => {
-    clearTimeout(activeViewTimer);
-    sharedAccountManager.stopLifecycleWatcher();
-    sharedMemoryManager.stopAutoGuard();
-    if (companionWatchdogTimer) {
-      clearInterval(companionWatchdogTimer);
-      companionWatchdogTimer = null;
-    }
-    try {
-      activeViewWatcher?.close?.();
-    } catch {
-      // Ignore watcher close error
-    }
-    await cdpBridge.dispose().catch(() => {});
-    if (process.env.AGY_DISABLE_EXTENSIONS !== '1' && process.env.AGY_DISABLE_EXTENSIONS !== 'true') {
-      for (const ext of installedExtensions) {
-        if (typeof ext?.onShutdown === 'function') {
-          await Promise.resolve(ext.onShutdown({ paths, storage, skipWorker })).catch(() => {});
-        }
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      const wasLeader = leaderLease.isLeader();
+      ownerLsWatchdog?.stop?.();
+      leaderLease.stop();
+      clearTimeout(activeViewTimer);
+      sharedAccountManager.stopLifecycleWatcher();
+      sharedMemoryManager.stopAutoGuard();
+      if (companionWatchdogTimer) {
+        clearInterval(companionWatchdogTimer);
+        companionWatchdogTimer = null;
       }
-    }
-    if (!skipWorker && startupHostEnv.hasWindowsHost) {
       try {
-        const themes = await storage.getThemes();
-        const status = await getBackdropStatus(paths, themes);
-        if (status.canAutoLaunch && status.running) {
-          await controlBackdropCompanion(paths, themes, 'stop');
-        }
+        activeViewWatcher?.close?.();
       } catch {
-        // Ignore companion shutdown error
+        // Ignore watcher close error
       }
-    }
-    await worker.stop();
-    await app.close();
+      await cdpBridge.dispose().catch(() => {});
+      if (process.env.AGY_DISABLE_EXTENSIONS !== '1' && process.env.AGY_DISABLE_EXTENSIONS !== 'true') {
+        for (const ext of installedExtensions) {
+          if (typeof ext?.onShutdown === 'function') {
+            await Promise.resolve(ext.onShutdown({ paths, storage, skipWorker })).catch(() => {});
+          }
+        }
+      }
+      if (!skipWorker && wasLeader && startupHostEnv.hasWindowsHost) {
+        try {
+          const themes = await storage.getThemes();
+          const status = await getBackdropStatus(paths, themes);
+          if (status.canAutoLaunch && status.running) {
+            await controlBackdropCompanion(paths, themes, 'stop');
+          }
+        } catch {
+          // Ignore companion shutdown error
+        }
+      }
+      await worker.stop();
+      await app.close();
+    })();
+    return shutdownPromise;
   };
+
+  if (!skipWorker && !disableLifecycleGuards && process.env.ANTIGRAVITY_LS_ADDRESS) {
+    ownerLsWatchdog = createOwnerLsWatchdog({
+      lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS,
+      checkIntervalMs: 5_000,
+      probeTimeoutMs: 1_500,
+      maxConsecutiveFailures: 3,
+      onOrphaned: () => {
+        void shutdown().finally(() => process.exit(0));
+      },
+    });
+    ownerLsWatchdog.start();
+  }
 
   process.once('SIGINT', () => {
     void shutdown().finally(() => process.exit(0));

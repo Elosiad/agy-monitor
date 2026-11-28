@@ -10596,6 +10596,25 @@ body.host-css-shared .other-card {
   color: var(--text-body);
 }
 
+.boost-hover-media {
+  margin-top: 7px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  background: rgba(12, 16, 26, 0.55);
+}
+
+.boost-hover-media[hidden] {
+  display: none;
+}
+
+.boost-hover-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+}
+
 .boost-hover-hint {
   margin-top: 6px;
   font-size: 10px;
@@ -10665,18 +10684,148 @@ body.host-css-shared .other-card {
 
 .boost-detail-body {
   flex: 1 1 auto;
+  min-height: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  padding: 20px 8px;
+  justify-content: safe center;
+  gap: 14px;
+  padding: 18px 8px;
+  overflow-y: auto;
 }
 
 .boost-detail-text {
   margin: 0;
-  max-width: 440px;
+  max-width: 520px;
   font-size: 13.5px;
   line-height: 1.75;
   color: var(--text-primary);
+}
+
+.boost-detail-media {
+  margin: 0;
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.boost-detail-media[hidden] {
+  display: none;
+}
+
+.boost-detail-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent-blue) 28%, var(--border-subtle));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  cursor: zoom-in;
+  transition: transform 0.16s ease;
+}
+
+.boost-detail-img.is-zoomed {
+  width: auto;
+  max-width: none;
+  min-width: 100%;
+  cursor: zoom-out;
+}
+
+.boost-detail-media:has(.boost-detail-img.is-zoomed) {
+  max-width: 100%;
+  overflow-x: auto;
+  align-items: flex-start;
+}
+
+.boost-detail-caption {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.boost-detail-caption[hidden] {
+  display: none;
+}
+
+.boost-detail-audit {
+  width: 100%;
+  max-width: 520px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 88%, var(--bg-canvas));
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.boost-detail-audit[hidden] {
+  display: none;
+}
+
+.boost-audit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.boost-audit-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.boost-audit-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.boost-audit-refresh {
+  padding: 2px 9px;
+  font-size: 11px;
+}
+
+.boost-audit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.boost-audit-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-elevated) 75%, transparent);
+}
+
+.boost-audit-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.boost-audit-value {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  word-break: break-word;
+}
+
+.boost-audit-summary {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-body);
 }
 
 .boost-detail-foot {
@@ -10829,4 +10978,124 @@ body.lite-mode .mad-lightbox-backdrop,
 body.lite-mode .boost-detail-modal,
 body.lite-mode .tp-modal-backdrop {
   animation: none !important;
+}
+
+/* ========== 防封模式 (Anti-Ban Mode) 分级选择、灰显禁用与防护提示样式 ========== */
+.other-card.is-antiban-active {
+  border-color: color-mix(in srgb, var(--accent-teal) 46%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-teal) 7%, var(--bg-surface));
+}
+
+.other-antiban-level-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.other-antiban-level-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.other-antiban-levels {
+  flex-wrap: wrap;
+}
+
+.other-antiban-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.other-antiban-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--bg-control) 84%, transparent);
+  border: 1px solid var(--border-hairline);
+  transition: opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.other-antiban-tag.is-blocked {
+  color: var(--text-muted);
+  text-decoration: line-through;
+  opacity: 0.52;
+  border-style: dashed;
+}
+
+.other-antiban-note {
+  margin-top: 7px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.antiban-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  margin-bottom: 10px;
+  border-radius: var(--ui-radius);
+  border: 1px solid color-mix(in srgb, var(--accent-teal) 42%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-teal) 10%, var(--bg-surface));
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.antiban-banner[hidden] {
+  display: none !important;
+}
+
+.antiban-banner-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-top: 5px;
+  flex-shrink: 0;
+  background: var(--accent-teal);
+}
+
+.antiban-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.is-antiban-locked {
+  opacity: 0.46;
+  filter: grayscale(0.85);
+  transition: opacity 0.16s ease, filter 0.16s ease;
+}
+
+.other-card.is-antiban-locked .other-switch,
+.other-card.is-antiban-locked input,
+.other-card.is-antiban-locked button,
+.theme-language-section.is-antiban-locked button,
+.acc-toolbar-card.is-antiban-locked button,
+.acc-group-bar.is-antiban-locked,
+.acc-filter-bar.is-antiban-locked,
+.acc-list.is-antiban-locked {
+  pointer-events: none;
+  cursor: not-allowed;
+}
+
+.is-antiban-disabled,
+button.is-antiban-disabled:disabled {
+  opacity: 0.4 !important;
+  filter: grayscale(0.9);
+  cursor: not-allowed !important;
+}
+
+body.is-antiban-accounts-locked .subnav-tab[data-subnav="accounts"] {
+  opacity: 0.56;
 }

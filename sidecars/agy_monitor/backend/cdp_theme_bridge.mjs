@@ -603,6 +603,16 @@ function buildRemoveHudExpr() {
     if (el && el.parentNode) el.parentNode.removeChild(el);
     var st = document.getElementById(${JSON.stringify(HUD_STYLE_ID)});
     if (st && st.parentNode) st.parentNode.removeChild(st);
+    var nativeNodes = document.querySelectorAll('#agy-monitor-native-hud, #agy-monitor-native-hud-portal');
+    for (var ni = 0; ni < nativeNodes.length; ni++) {
+      var nn = nativeNodes[ni];
+      if (!nn) continue;
+      if (typeof nn.__agyDispose === 'function') {
+        try { nn.__agyDispose(); } catch (e) {}
+      }
+      if (nn.parentNode) nn.parentNode.removeChild(nn);
+    }
+    try { delete window.__agyMonitorNativeHud; } catch (e) {}
     return true;
   })()`;
 }
@@ -1412,8 +1422,41 @@ export function createCdpThemeBridge(paths, { onHudStateChange = null } = {}) {
     }
   };
 
-  const wantDomHudFor = (themes = latestThemes) =>
-    Boolean(themes && themes.hudEnabled !== false && themes.hudInjectionMode !== 'uia');
+  const readDiskHostInjectGuard = () => {
+    let blocked = false;
+    let uiaMode = false;
+    try {
+      if (paths?.userPrefsFile && fs.existsSync(paths.userPrefsFile)) {
+        const p = JSON.parse(fs.readFileSync(paths.userPrefsFile, 'utf8'));
+        if (typeof p?.antiBanLevel === 'string' && p.antiBanLevel.trim()) {
+          const lvl = p.antiBanLevel.trim().toLowerCase();
+          blocked = lvl === 'medium' || lvl === 'med' || lvl === 'balanced' || lvl === 'strict' || lvl === 'all' || lvl === 'max' || lvl === 'full';
+        } else if (typeof p?.antiBanMode === 'boolean') {
+          blocked = p.antiBanMode === true;
+        }
+      }
+    } catch {
+      // Ignore transient disk read errors
+    }
+    try {
+      if (paths?.themesFile && fs.existsSync(paths.themesFile)) {
+        const t = JSON.parse(fs.readFileSync(paths.themesFile, 'utf8'));
+        if (t && (t.hudInjectionMode === 'uia' || t.hudEnabled === false)) {
+          uiaMode = true;
+        }
+      }
+    } catch {
+      // Ignore transient disk read errors
+    }
+    return { blocked, uiaMode };
+  };
+
+  const wantDomHudFor = (themes = latestThemes) => {
+    if (!themes || themes.hudEnabled === false || themes.hudInjectionMode === 'uia') return false;
+    const guard = readDiskHostInjectGuard();
+    if (guard.blocked || guard.uiaMode) return false;
+    return true;
+  };
 
   const isNativeMainProcessAlive = () => {
     try {
@@ -1525,6 +1568,19 @@ export function createCdpThemeBridge(paths, { onHudStateChange = null } = {}) {
     if (wantCdp && !hudTickTimer && !disposed) {
       hudTickTimer = setInterval(() => {
         if (disposed || !hasOpenSessions()) return;
+        const guard = readDiskHostInjectGuard();
+        if (guard.blocked || guard.uiaMode) {
+          void (async () => {
+            await removeHudAll().catch(() => {});
+            if (guard.blocked) {
+              await removeCssAll().catch(() => {});
+              await restoreHostI18nAll().catch(() => {});
+              closeAllSessions();
+              ensureLoops(false);
+            }
+          })();
+          return;
+        }
         const wantHud = wantDomHudFor(latestThemes);
         if (wantHud && (latestThemes?.hostThemeMode === 'cdp' || !isNativeMainProcessAlive())) {
           void syncHudAll();
@@ -1539,7 +1595,13 @@ export function createCdpThemeBridge(paths, { onHudStateChange = null } = {}) {
 
   const updateHudData = async (hudPayload) => {
     latestHudData = hudPayload || null;
-    if (disposed || !hasOpenSessions() || !wantDomHudFor(latestThemes)) return false;
+    if (disposed || !hasOpenSessions()) return false;
+    if (!wantDomHudFor(latestThemes)) {
+      if (isHudInjected()) {
+        await removeHudAll().catch(() => {});
+      }
+      return false;
+    }
     if (latestThemes?.hostThemeMode !== 'cdp' && isNativeMainProcessAlive()) {
       return true;
     }
@@ -1556,6 +1618,20 @@ export function createCdpThemeBridge(paths, { onHudStateChange = null } = {}) {
       latestLiteMode = options.liteMode;
     } else if (typeof themes?.liteMode === 'boolean') {
       latestLiteMode = themes.liteMode;
+    }
+    const diskGuard = readDiskHostInjectGuard();
+    const forceTearDownHostInject = Boolean(options.antiBanBlockHostInject || diskGuard.blocked);
+    if (forceTearDownHostInject) {
+      clearWallpaperCache();
+      latestHostLanguage = 'en';
+      if (hasOpenSessions()) {
+        await removeHudAll().catch(() => {});
+        await removeCssAll().catch(() => {});
+        await restoreHostI18nAll().catch(() => {});
+        closeAllSessions();
+      }
+      ensureLoops(false);
+      return getStatus(themes);
     }
     const port = clampInt(themes.cdpPort, 1024, 65535, DEFAULT_CDP_PORT);
     if (port !== activePort && sessions.size > 0 && !options.keepConnectedPort) {
@@ -1589,6 +1665,9 @@ export function createCdpThemeBridge(paths, { onHudStateChange = null } = {}) {
     const ok = await ensureConnected(port);
     ensureLoops(isCdpMode || wantCdpCss || wantDomHud || (hasOpenSessions() && latestHostLanguage === 'zh-CN'));
     if (!ok) {
+      if (!wantDomHud && isHudInjected()) {
+        await removeHudAll().catch(() => {});
+      }
       return getStatus(themes);
     }
 

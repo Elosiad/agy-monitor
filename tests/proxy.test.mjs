@@ -239,7 +239,7 @@ test('proxy_manager: live HTTP CONNECT & SOCKS5 (with auth) tunnel connectivity 
   }
 });
 
-test('proxy integration: storage default ON, API validation/persistence, native main hook, and Other tab top placement', async () => {
+test('proxy integration: safe default OFF under medium anti-ban, API validation/persistence when unlocked, native main hook, and Other tab layout', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-proxy-int-'));
   try {
     const paths = resolvePaths({
@@ -249,22 +249,34 @@ test('proxy integration: storage default ON, API validation/persistence, native 
     });
     const storage = createStorage(paths);
 
-    // 1. Default prefs have proxy.enabled === true
+    // 1. Default prefs enable medium anti-ban and keep proxy disabled by default
     const initPrefs = await storage.getPrefs();
-    assert.equal(initPrefs.proxy.enabled, true);
+    assert.equal(initPrefs.antiBanLevel, 'medium');
+    assert.equal(initPrefs.antiBanMode, true);
+    assert.equal(initPrefs.proxy.enabled, false);
     assert.equal(initPrefs.proxy.mode, 'auto');
 
     // 2. Sidecar API routes
     const routes = createMonitorHandlers({ paths, storage });
     const getPrefs = routes.get('GET /api/preferences');
+    const postAntiBan = routes.get('POST /api/preferences/anti-ban');
     const postProxy = routes.get('POST /api/preferences/proxy');
     const postTest = routes.get('POST /api/proxy/test');
     assert.equal(typeof postProxy, 'function');
     assert.equal(typeof postTest, 'function');
 
     const prefResp = await getPrefs();
-    assert.equal(prefResp.proxy.enabled, true);
+    assert.equal(prefResp.proxy.enabled, false);
     assert.equal(typeof prefResp.proxyStatus.state, 'string');
+
+    // Under default medium anti-ban, proxy config writes are blocked (403)
+    const blockedResp = await postProxy({ enabled: true, url: 'http://127.0.0.1:7897' });
+    assert.equal(blockedResp.status, 403);
+
+    // Switching to 'high' (high-risk only) unlocks proxy while still blocking multi-account
+    const highResp = await postAntiBan({ level: 'high' });
+    assert.equal(highResp.ok, true);
+    assert.equal(highResp.antiBanLevel, 'high');
 
     // Reject malformed URL with HTTP 400
     const badResp = await postProxy({ url: 'ftp://bad.host:21' });
@@ -320,14 +332,18 @@ test('proxy integration: storage default ON, API validation/persistence, native 
     assert.match(mainHookSrc, /defaultSession\.setProxy/);
     assert.doesNotMatch(mainHookSrc, /NODE_USE_ENV_PROXY/);
 
-    // 4. HTML places #otherProxyCard at the VERY TOP of #panelOther (before #otherQuotaMasterCard) & default checked
+    // 4. HTML places #otherProxyCard -> #otherAntiBanCard -> #otherQuotaMasterCard, with safe default switches
     const frontendDir = path.resolve(process.cwd(), 'sidecars/agy_monitor/frontend');
     const html = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
     const panelStart = html.indexOf('id="panelOther"');
     const proxyCardIdx = html.indexOf('id="otherProxyCard"', panelStart);
+    const antiBanCardIdx = html.indexOf('id="otherAntiBanCard"', panelStart);
     const quotaCardIdx = html.indexOf('id="otherQuotaMasterCard"', panelStart);
-    assert.ok(panelStart > 0 && proxyCardIdx > panelStart && quotaCardIdx > proxyCardIdx);
-    assert.match(html, /id="otherProxyToggle"[\s\S]{0,120}\bchecked\b/);
+    assert.ok(panelStart > 0 && proxyCardIdx > panelStart && antiBanCardIdx > proxyCardIdx && quotaCardIdx > antiBanCardIdx);
+    const antiBanInputTag = html.match(/<input[^>]*id="otherAntiBanToggle"[^>]*>/i)?.[0] || '';
+    const proxyInputTag = html.match(/<input[^>]*id="otherProxyToggle"[^>]*>/i)?.[0] || '';
+    assert.match(antiBanInputTag, /\schecked(?=[\s/>=])/i);
+    assert.doesNotMatch(proxyInputTag, /\schecked(?=[\s/>=])/i);
 
     // 5. Frontend bundle compiles cleanly with updated other_hub.js
     const bundle = await buildFrontendBundle(frontendDir);

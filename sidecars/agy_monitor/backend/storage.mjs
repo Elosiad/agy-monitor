@@ -146,6 +146,41 @@ function clonePalette(p) {
   };
 }
 
+export const ANTI_BAN_LEVELS = Object.freeze(['off', 'high', 'medium', 'strict']);
+export const DEFAULT_ANTI_BAN_LEVEL = 'medium';
+
+export function normalizeAntiBanLevel(raw, legacyAntiBanMode = undefined) {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'off' || clean === 'none' || clean === 'false' || clean === '0') return 'off';
+    if (clean === 'high' || clean === 'accounts' || clean === 'low_impact') return 'high';
+    if (clean === 'medium' || clean === 'med' || clean === 'balanced') return 'medium';
+    if (clean === 'strict' || clean === 'all' || clean === 'max' || clean === 'full') return 'strict';
+  }
+  if (typeof legacyAntiBanMode === 'boolean') {
+    return legacyAntiBanMode ? 'strict' : 'off';
+  }
+  return DEFAULT_ANTI_BAN_LEVEL;
+}
+
+export function getAntiBanPolicy(levelOrPrefs) {
+  const level =
+    typeof levelOrPrefs === 'string'
+      ? normalizeAntiBanLevel(levelOrPrefs)
+      : normalizeAntiBanLevel(
+          levelOrPrefs?.antiBanLevel,
+          typeof levelOrPrefs?.antiBanMode === 'boolean' ? levelOrPrefs.antiBanMode : undefined,
+        );
+  return {
+    level,
+    enabled: level !== 'off',
+    blockAccounts: level === 'high' || level === 'medium' || level === 'strict',
+    blockHostInject: level === 'medium' || level === 'strict',
+    blockProxy: level === 'medium' || level === 'strict',
+    blockActiveQuotaRpc: level === 'strict',
+  };
+}
+
 function defaultPrefs() {
   return {
     version: 1,
@@ -156,19 +191,58 @@ function defaultPrefs() {
     activePromptId: 'official',
     followLatestSession: true,
     quotaQueryEnabled: true,
+    antiBanLevel: DEFAULT_ANTI_BAN_LEVEL,
+    antiBanMode: true,
+    antiBanProfiles: {},
     liteMode: false,
     boost: {
       batchOps: false,
       compactOutput: false,
       outlineFirst: false,
+      ttftBoost: false,
+      auditSaver: false,
     },
-    proxy: { ...DEFAULT_PROXY_CONFIG },
+    proxy: { ...DEFAULT_PROXY_CONFIG, enabled: false },
     memoryGuard: {
       autoTrimEnabled: true,
       thresholdMb: 1800,
       intervalMin: 10,
     },
   };
+}
+
+function normalizeAntiBanProfile(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  if (typeof raw.proxyEnabled === 'boolean') out.proxyEnabled = raw.proxyEnabled;
+  if (raw.hostThemeMode === 'inject' || raw.hostThemeMode === 'cdp' || raw.hostThemeMode === 'backdrop') {
+    out.hostThemeMode = raw.hostThemeMode;
+  }
+  if (raw.hudInjectionMode === 'asar' || raw.hudInjectionMode === 'cdp' || raw.hudInjectionMode === 'uia') {
+    out.hudInjectionMode = raw.hudInjectionMode;
+  }
+  if (typeof raw.hudAutoReinject === 'boolean') out.hudAutoReinject = raw.hudAutoReinject;
+  if (typeof raw.backdropEnabled === 'boolean') out.backdropEnabled = raw.backdropEnabled;
+  if (typeof raw.hudEnabled === 'boolean') out.hudEnabled = raw.hudEnabled;
+  if (typeof raw.quotaQueryEnabled === 'boolean') out.quotaQueryEnabled = raw.quotaQueryEnabled;
+  if (VALID_LANGUAGES.has(raw.language)) out.language = raw.language;
+  if (typeof raw.accountsAutoSwitchEnabled === 'boolean') {
+    out.accountsAutoSwitchEnabled = raw.accountsAutoSwitchEnabled;
+  }
+  if (Number.isFinite(Number(raw.savedAtMs)) && Number(raw.savedAtMs) > 0) {
+    out.savedAtMs = Math.round(Number(raw.savedAtMs));
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function normalizeAntiBanProfiles(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const lvl of ANTI_BAN_LEVELS) {
+    const clean = normalizeAntiBanProfile(raw[lvl]);
+    if (clean) out[lvl] = clean;
+  }
+  return out;
 }
 
 function defaultSessionsMeta(nowMs = Date.now()) {
@@ -193,10 +267,10 @@ function defaultThemesState() {
     syncGlobal: true,
     backdropEnabled: true,
     hudEnabled: true,
-    hudInjectionMode: 'asar',
-    hudAutoReinject: true,
+    hudInjectionMode: 'uia',
+    hudAutoReinject: false,
     zeroUiaMode: false,
-    hostThemeMode: 'inject',
+    hostThemeMode: 'backdrop',
     cdpPort: 9229,
     hostBlendPct: 25,
     activeWallpaperId: 'wp-1',
@@ -537,6 +611,8 @@ export function createStorage(paths) {
       batchOps: rawBoost.batchOps === true,
       compactOutput: rawBoost.compactOutput === true,
       outlineFirst: rawBoost.outlineFirst === true,
+      ttftBoost: rawBoost.ttftBoost === true,
+      auditSaver: rawBoost.auditSaver === true,
     };
 
     const proxy = normalizeProxyConfig(raw.proxy);
@@ -569,6 +645,16 @@ export function createStorage(paths) {
         typeof raw.quotaQueryEnabled === 'boolean'
           ? raw.quotaQueryEnabled
           : base.quotaQueryEnabled,
+      antiBanLevel: normalizeAntiBanLevel(
+        raw.antiBanLevel,
+        typeof raw.antiBanMode === 'boolean' ? raw.antiBanMode : undefined,
+      ),
+      antiBanMode:
+        normalizeAntiBanLevel(
+          raw.antiBanLevel,
+          typeof raw.antiBanMode === 'boolean' ? raw.antiBanMode : undefined,
+        ) !== 'off',
+      antiBanProfiles: normalizeAntiBanProfiles(raw.antiBanProfiles),
       liteMode:
         typeof raw.liteMode === 'boolean'
           ? raw.liteMode
@@ -869,9 +955,26 @@ export function createStorage(paths) {
           patch.proxy && typeof patch.proxy === 'object'
             ? { ...current.proxy, ...patch.proxy }
             : current.proxy;
+        const mergedAntiBanProfiles =
+          patch.antiBanProfiles && typeof patch.antiBanProfiles === 'object'
+            ? { ...current.antiBanProfiles, ...patch.antiBanProfiles }
+            : current.antiBanProfiles;
+        const resolvedAntiBanLevel =
+          patch.antiBanLevel !== undefined
+            ? normalizeAntiBanLevel(patch.antiBanLevel)
+            : patch.antiBanMode !== undefined
+              ? patch.antiBanMode
+                ? current.antiBanLevel !== 'off'
+                  ? current.antiBanLevel
+                  : 'strict'
+                : 'off'
+              : current.antiBanLevel;
         const next = normalizePrefs({
           ...current,
           ...patch,
+          antiBanLevel: resolvedAntiBanLevel,
+          antiBanMode: resolvedAntiBanLevel !== 'off',
+          antiBanProfiles: mergedAntiBanProfiles,
           windowCap: resolvedCap,
           contextWindowCap: resolvedCap,
           boost: mergedBoost,
