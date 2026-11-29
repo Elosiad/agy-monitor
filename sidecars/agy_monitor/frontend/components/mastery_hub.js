@@ -46,6 +46,25 @@ function makeSvgEl(tag, attrs = {}) {
   return el;
 }
 
+function buildFlameIconSvg(filled) {
+  const svg = makeSvgEl("svg", {
+    width: 11,
+    height: 11,
+    viewBox: "0 0 16 16",
+    fill: filled ? "currentColor" : "none",
+    "aria-hidden": "true",
+  });
+  svg.appendChild(
+    makeSvgEl("path", {
+      d: "M8.7 1.8c.2 1.6 1.5 2.5 2.3 3.7.8 1.2 1.1 2.7.5 4.2a4.3 4.3 0 0 1-7.9.4c-.7-1.4-.4-3 .5-4.3.2 1 .8 1.5 1.4 1.7-.3-1.7.7-3.8 3.2-5.7Z",
+      stroke: "currentColor",
+      "stroke-width": "1.25",
+      "stroke-linejoin": "round",
+    })
+  );
+  return svg;
+}
+
 function buildStarIconSvg(filled) {
   const svg = makeSvgEl("svg", {
     width: 11,
@@ -1071,7 +1090,13 @@ async function callJson(apiFetch, url, options = {}) {
   return data;
 }
 
-export function createMasteryHub({ apiFetch, onSelectConversation, onFavoritesChanged, onToast } = {}) {
+export function createMasteryHub({
+  apiFetch,
+  onSelectConversation,
+  onFavoritesChanged,
+  onCacheKeeperChange,
+  onToast,
+} = {}) {
   const overviewViewEl = document.getElementById("masteryOverviewView");
   const detailViewEl = document.getElementById("masteryDetailView");
   const madBackBtn = document.getElementById("madBackBtn");
@@ -1167,6 +1192,10 @@ export function createMasteryHub({ apiFetch, onSelectConversation, onFavoritesCh
   let favoriteIdsState = [];
   let favoriteMutationSeq = 0;
   let favoriteSaveInFlight = 0;
+  let keepaliveIdsState = [];
+  let keepaliveSessionsMap = {};
+  let keepaliveMutationSeq = 0;
+  let keepaliveSaveInFlight = 0;
 
   let draftProto = "openai";
   let draftModels = [...PROTOCOL_PRESETS.openai.models];
@@ -1927,8 +1956,10 @@ export function createMasteryHub({ apiFetch, onSelectConversation, onFavoritesCh
     ];
     for (let i = 0; i < sessions.length; i += 1) {
       const s = sessions[i];
+      const isKeep = keepaliveIdsState.includes(s.id);
+      const ck = keepaliveSessionsMap?.[s.id];
       parts.push(
-        `${s.id}\x1f${s.status || ""}\x1f${s.isRead ? 1 : 0}\x1f${s.isFavorite ? 1 : 0}\x1f${s.subAgentCount || 0}\x1f${s.project || ""}\x1f${s.name || ""}\x1f${s.tag || ""}\x1f${s.progress ?? 0}`
+        `${s.id}\x1f${s.status || ""}\x1f${s.isRead ? 1 : 0}\x1f${s.isFavorite ? 1 : 0}\x1f${isKeep ? 1 : 0}\x1f${ck?.halted ? 1 : 0}\x1f${ck?.consecutivePings || 0}\x1f${s.subAgentCount || 0}\x1f${s.project || ""}\x1f${s.name || ""}\x1f${s.tag || ""}\x1f${s.progress ?? 0}`
       );
     }
     return parts.join("\x1e");
@@ -2783,6 +2814,50 @@ export function createMasteryHub({ apiFetch, onSelectConversation, onFavoritesCh
     }
   };
 
+  const toggleKeepaliveSession = async (session) => {
+    const id = String(session?.id || "").trim();
+    if (!id || typeof apiFetch !== "function") return;
+    const reqKeepSeq = ++keepaliveMutationSeq;
+    keepaliveSaveInFlight += 1;
+    const prevIds = [...keepaliveIdsState];
+    const willEnable = !prevIds.includes(id);
+    const nextIds = willEnable ? [...prevIds, id] : prevIds.filter((item) => item !== id);
+    keepaliveIdsState = nextIds;
+
+    if (lastSnapshot && Array.isArray(lastSnapshot.sessions)) {
+      renderSnapshot(lastSnapshot);
+    }
+
+    try {
+      const resp = await callJson(apiFetch, "/api/cache-keeper/toggle", {
+        method: "POST",
+        body: JSON.stringify({ conversationId: id, enabled: willEnable }),
+      });
+      if (destroyed) return;
+      if (reqKeepSeq === keepaliveMutationSeq) {
+        const nextCfgIds = resp?.status?.config?.enabledConversations || resp?.config?.enabledConversations;
+        if (Array.isArray(nextCfgIds)) {
+          keepaliveIdsState = nextCfgIds.map(String);
+        }
+        if (resp?.status?.sessions && typeof resp.status.sessions === "object") {
+          keepaliveSessionsMap = resp.status.sessions;
+        }
+        onCacheKeeperChange?.(resp?.status || resp);
+      }
+    } catch {
+      if (destroyed) return;
+      if (reqKeepSeq === keepaliveMutationSeq) {
+        keepaliveIdsState = prevIds;
+        onToast?.("切换对话续火失败", "error");
+      }
+    } finally {
+      keepaliveSaveInFlight = Math.max(0, keepaliveSaveInFlight - 1);
+      if (!destroyed && reqKeepSeq === keepaliveMutationSeq) {
+        void refreshMastery({ force: true });
+      }
+    }
+  };
+
   const renderSnapshot = (snap, { reqCfgSeq = null, reqSelSeq = null, reqFavSeq = null } = {}) => {
     if (!snap) return;
     const isStaleSelection = reqSelSeq !== null && reqSelSeq !== selectionSeq;
@@ -2805,6 +2880,15 @@ export function createMasteryHub({ apiFetch, onSelectConversation, onFavoritesCh
       } else if (Array.isArray(snap.sessions)) {
         favoriteIdsState = snap.sessions.filter((item) => item.isFavorite).map((item) => String(item.id));
       }
+    }
+    if (keepaliveSaveInFlight === 0 && snap.cacheKeeper && typeof snap.cacheKeeper === "object") {
+      keepaliveIdsState = Array.isArray(snap.cacheKeeper.config?.enabledConversations)
+        ? snap.cacheKeeper.config.enabledConversations.map(String)
+        : [];
+      keepaliveSessionsMap =
+        snap.cacheKeeper.sessions && typeof snap.cacheKeeper.sessions === "object"
+          ? snap.cacheKeeper.sessions
+          : {};
     }
     if (snap.selectedSessionId && reqSelSeq === null) {
       selectedSessionId = snap.selectedSessionId;
@@ -2888,6 +2972,26 @@ export function createMasteryHub({ apiFetch, onSelectConversation, onFavoritesCh
               void toggleFavoriteSession(s);
             });
 
+            const isKeep = keepaliveIdsState.includes(s.id);
+            const ckInfo = keepaliveSessionsMap?.[s.id] || null;
+            const isKeepHalted = Boolean(isKeep && ckInfo?.halted);
+            const keepBtn = document.createElement("button");
+            keepBtn.type = "button";
+            keepBtn.className = `mv-f-keep-btn${isKeep ? " is-keepalive-on" : ""}${isKeepHalted ? " is-halted" : ""}`;
+            const keepTip = isKeep
+              ? isKeepHalted
+                ? "自动续火已达上限熔断，点击关闭"
+                : `已开启自动续火 (${Number(ckInfo?.consecutivePings) || 0}/${Number(ckInfo?.maxConsecutivePings) || 6})，点击关闭`
+              : "点击为此会话开启 KV-Cache 自动续火";
+            keepBtn.setAttribute("aria-label", keepTip);
+            keepBtn.setAttribute("aria-pressed", String(isKeep));
+            keepBtn.title = keepTip;
+            keepBtn.appendChild(buildFlameIconSvg(isKeep));
+            keepBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              void toggleKeepaliveSession(s);
+            });
+
             const subCount = document.createElement("span");
             subCount.className = `mv-f-subcount${s.subAgentCount === 0 ? " is-zero" : ""}`;
             subCount.textContent = String(s.subAgentCount || 0);
@@ -2916,6 +3020,7 @@ export function createMasteryHub({ apiFetch, onSelectConversation, onFavoritesCh
 
             row.appendChild(lamp);
             row.appendChild(favBtn);
+            row.appendChild(keepBtn);
             row.appendChild(subCount);
             row.appendChild(proj);
             row.appendChild(name);
@@ -2934,7 +3039,7 @@ export function createMasteryHub({ apiFetch, onSelectConversation, onFavoritesCh
 
             row.addEventListener("click", selectRow);
             row.addEventListener("keydown", (e) => {
-              if (e.target && e.target.closest?.(".mv-f-fav-btn")) return;
+              if (e.target && e.target.closest?.(".mv-f-fav-btn, .mv-f-keep-btn")) return;
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
                 selectRow();

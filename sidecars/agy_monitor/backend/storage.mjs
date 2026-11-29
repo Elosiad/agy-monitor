@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteBuffer, atomicWriteJson } from './paths.mjs';
 import { DEFAULT_PROXY_CONFIG, normalizeProxyConfig } from './proxy_manager.mjs';
+import { DEFAULT_CACHE_KEEPER_CONFIG, sanitizeCacheKeeperConfig } from './cache_keeper.mjs';
 
 export const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 export const VALID_LANGUAGES = new Set(['zh-CN', 'en']);
@@ -208,6 +209,7 @@ function defaultPrefs() {
       thresholdMb: 1800,
       intervalMin: 10,
     },
+    cacheKeeper: sanitizeCacheKeeperConfig(DEFAULT_CACHE_KEEPER_CONFIG),
   };
 }
 
@@ -662,6 +664,7 @@ export function createStorage(paths) {
       boost,
       proxy,
       memoryGuard,
+      cacheKeeper: sanitizeCacheKeeperConfig(raw.cacheKeeper),
     };
   }
 
@@ -980,10 +983,25 @@ export function createStorage(paths) {
           boost: mergedBoost,
           proxy: mergedProxy,
           memoryGuard: mergedGuard,
+          cacheKeeper:
+            patch.cacheKeeper && typeof patch.cacheKeeper === 'object'
+              ? sanitizeCacheKeeperConfig({ ...current.cacheKeeper, ...patch.cacheKeeper })
+              : current.cacheKeeper,
         });
         await atomicWriteJson(paths.userPrefsFile, next);
         return next;
       });
+    },
+
+    async getCacheKeeperConfig() {
+      const prefs = await this.getPrefs();
+      return sanitizeCacheKeeperConfig(prefs?.cacheKeeper);
+    },
+
+    async saveCacheKeeperConfig(cfg = {}) {
+      const clean = sanitizeCacheKeeperConfig(cfg);
+      const updated = await this.updatePrefs({ cacheKeeper: clean });
+      return sanitizeCacheKeeperConfig(updated?.cacheKeeper || clean);
     },
 
     async getSessionsMeta() {

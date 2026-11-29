@@ -26,6 +26,32 @@ function formatSessionLabel(contextInfo, tr) {
     : tr("runtime.followSessionTag", "跟随 {title}", "Following {title}", { title: shortName });
 }
 
+function formatKeepaliveTag(contextInfo, tr) {
+  const id = typeof contextInfo?.activeConvId === "string" ? contextInfo.activeConvId.trim() : "";
+  const entry = id ? contextInfo?.cacheKeeper?.sessions?.[id] : null;
+  if (!entry || !entry.enabled) return "";
+  const count = Number(entry.consecutivePings) || 0;
+  const max = Number(entry.maxConsecutivePings) || 6;
+  if (entry.halted) {
+    return tr("runtime.keepaliveHaltedSub", "保温已熔断 ({count}/{max})", "Keepalive halted ({count}/{max})", {
+      count: String(count),
+      max: String(max),
+    });
+  }
+  const remSec =
+    entry.anchorMs > 0
+      ? Math.max(0, Math.ceil((entry.anchorMs + (Number(entry.ttlSec) || 240) * 1000 - Date.now()) / 1000))
+      : 0;
+  const mins = Math.floor(remSec / 60);
+  const secs = remSec % 60;
+  const rem = `${mins}:${String(secs).padStart(2, "0")}`;
+  return tr("runtime.keepaliveSub", "保温 {rem} ({count}/{max})", "Keepalive {rem} ({count}/{max})", {
+    rem,
+    count: String(count),
+    max: String(max),
+  });
+}
+
 function renderSubSegments(el, segments) {
   if (!el) return;
   const fullText = segments.map((seg) => seg.text).join(" · ");
@@ -81,10 +107,12 @@ export function createRuntimeBar({ t } = {}) {
     }
     if (speedSubEl) {
       const sessionTag = formatSessionLabel(contextInfo, tr);
+      const keepaliveTag = formatKeepaliveTag(contextInfo, tr);
       if (!hasLatest) {
-        const waitingText = sessionTag
-          ? `${tr("runtime.speedSampling", "等待首轮流式输出采样", "Waiting for streamed step sample")} · ${sessionTag}`
-          : tr("runtime.speedSampling", "等待首轮流式输出采样", "Waiting for streamed step sample");
+        const parts = [tr("runtime.speedSampling", "等待首轮流式输出采样", "Waiting for streamed step sample")];
+        if (sessionTag) parts.push(sessionTag);
+        if (keepaliveTag) parts.push(keepaliveTag);
+        const waitingText = parts.join(" · ");
         speedSubEl.textContent = waitingText;
         speedSubEl.title = waitingText;
         return;
@@ -106,6 +134,9 @@ export function createRuntimeBar({ t } = {}) {
       }
       if (sessionTag) {
         segments.push({ text: sessionTag, highlight: false });
+      }
+      if (keepaliveTag) {
+        segments.push({ text: keepaliveTag, highlight: true, tone: "speed" });
       }
       renderSubSegments(speedSubEl, segments);
     }

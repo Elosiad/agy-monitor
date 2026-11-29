@@ -430,6 +430,7 @@ export function mountMonitorApp() {
         activeConvId: dispId,
         activeConvTitle: findSessionTitle(state.snapshot?.sessionsHub, dispId),
         followLatest: state.followLatest,
+        cacheKeeper: state.snapshot?.cacheKeeper,
       });
       if (prefs.windowCap) {
         components.contextPie?.update(state.snapshot?.contextPie, prefs.windowCap, {
@@ -527,7 +528,7 @@ export function mountMonitorApp() {
         if (state.quotaQueryEnabled) {
           components.quotaCards?.notifyTokenActivity?.(data.tokenUsage?.totalTokens);
         }
-        components.sessionsHub?.update(data.sessionsHub, nextConvId);
+        components.sessionsHub?.update(data.sessionsHub, nextConvId, data.cacheKeeper);
         lastKnownActiveCount = Array.isArray(data.sessionsHub?.active)
           ? data.sessionsHub.active.length
           : 0;
@@ -535,6 +536,7 @@ export function mountMonitorApp() {
           activeConvId: nextConvId,
           activeConvTitle: findSessionTitle(data.sessionsHub, nextConvId),
           followLatest: state.followLatest,
+          cacheKeeper: data.cacheKeeper,
         });
         mountedExtensions.forEach((ext) => ext?.onSnapshot?.(data));
         state.snapshot = data;
@@ -647,6 +649,19 @@ export function mountMonitorApp() {
     onMarkRead: () => {
       refreshSnapshot({ force: true });
     },
+    onCacheKeeperChange: (nextCacheKeeper) => {
+      if (state.snapshot && nextCacheKeeper) {
+        state.snapshot.cacheKeeper = nextCacheKeeper;
+      }
+      const dispId = state.displayConvId || state.snapshot?.activeConvId || state.lockedConvId || "";
+      components.runtimeBar?.update(state.snapshot?.runtimeTelemetry, {
+        activeConvId: dispId,
+        activeConvTitle: findSessionTitle(state.snapshot?.sessionsHub, dispId),
+        followLatest: state.followLatest,
+        cacheKeeper: nextCacheKeeper,
+      });
+      components.masteryHub?.refresh?.({ force: true });
+    },
     onToast: showToast,
   });
 
@@ -658,6 +673,9 @@ export function mountMonitorApp() {
     apiFetch,
     onSelectConversation: handleConversationSelected,
     onFavoritesChanged: () => {
+      refreshSnapshot({ force: true });
+    },
+    onCacheKeeperChange: () => {
       refreshSnapshot({ force: true });
     },
     onToast: showToast,

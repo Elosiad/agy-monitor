@@ -595,11 +595,14 @@ export function queryBatchConvHudMetrics(cacheDbPath, sessions = [], windowCap =
       const upstreamSelect = latestCols.has('latest_upstream_model')
         ? 'latest_upstream_model'
         : 'NULL AS latest_upstream_model';
+      const modelAtSelect = latestCols.has('latest_model_at_ms')
+        ? 'latest_model_at_ms'
+        : '0 AS latest_model_at_ms';
       const ids = top.map((s) => String(s.id));
       const placeholders = ids.map(() => '?').join(', ');
       const rows = db
         .prepare(
-          `SELECT conv_id, latest_model, ${upstreamSelect}, latest_context_tokens, latest_speed_tok_s,
+          `SELECT conv_id, latest_model, ${upstreamSelect}, ${modelAtSelect}, latest_context_tokens, latest_speed_tok_s,
                   latest_uncached_input, latest_cache_read
            FROM conv_latest_metrics
            WHERE conv_id IN (${placeholders})`,
@@ -641,6 +644,7 @@ export function queryBatchConvHudMetrics(cacheDbPath, sessions = [], windowCap =
       upstreamModelId:
         (typeof row?.latest_upstream_model === 'string' && row.latest_upstream_model.trim()) ||
         (typeof row?.latest_model === 'string' ? row.latest_model.trim() : ''),
+      latestModelAtMs: Math.max(0, Math.round(Number(row?.latest_model_at_ms || 0))),
     };
   });
 }

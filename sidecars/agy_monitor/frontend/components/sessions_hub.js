@@ -143,6 +143,39 @@ function createCloseIcon() {
   ]);
 }
 
+function createFlameIcon(active) {
+  return makeSvg(
+    11,
+    [
+      {
+        attrs: {
+          d: "M8.7 1.8c.2 1.6 1.5 2.5 2.3 3.7.8 1.2 1.1 2.7.5 4.2a4.3 4.3 0 0 1-7.9.4c-.7-1.4-.4-3 .5-4.3.2 1 .8 1.5 1.4 1.7-.3-1.7.7-3.8 3.2-5.7Z",
+          stroke: "currentColor",
+          "stroke-width": "1.25",
+          "stroke-linejoin": "round",
+        },
+      },
+    ],
+    { fill: active ? "currentColor" : "none" }
+  );
+}
+
+function formatCountdown(remainingMs) {
+  const sec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function formatDurationWords(totalSec) {
+  const sec = Math.max(0, Math.round(Number(totalSec) || 0));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m > 0 && s > 0) return `${m}m${s}s`;
+  if (m > 0) return `${m}m`;
+  return `${s}s`;
+}
+
 function extractWorkspaceName(rawWorkspace, fallbackLabel) {
   if (!rawWorkspace || typeof rawWorkspace !== "string") return fallbackLabel;
   let cleaned = rawWorkspace.trim().replace(/^file:\/+/i, "");
@@ -165,6 +198,7 @@ export function createSessionsHub({
   onSelectConversation,
   onFavoritesChanged,
   onMarkRead,
+  onCacheKeeperChange,
   onToast,
 } = {}) {
   const activeListEl = document.getElementById("activeSessionsList");
@@ -179,6 +213,24 @@ export function createSessionsHub({
   const favoriteAddBtn = document.getElementById("favoriteAddBtn");
   const favoriteAddDropdown = document.getElementById("favoriteAddDropdown");
   const feedbackEl = document.getElementById("sessionsFeedback");
+  const ckWrap = document.getElementById("cacheKeeperSettingsWrap");
+  const ckSettingsBtn = document.getElementById("cacheKeeperSettingsBtn");
+  const ckActiveCountEl = document.getElementById("cacheKeeperActiveCount");
+  const ckPopover = document.getElementById("cacheKeeperPopover");
+  const ckCloseBtn = document.getElementById("cacheKeeperCloseBtn");
+  const ckTtlInput = document.getElementById("ckTtlSecInput");
+  const ckLeadInput = document.getElementById("ckLeadSecInput");
+  const ckMaxPingsInput = document.getElementById("ckMaxPingsInput");
+  const ckMinCtxInput = document.getElementById("ckMinCtxInput");
+  const ckPromptInput = document.getElementById("ckPromptInput");
+  const ckPreviewEl = document.getElementById("cacheKeeperPreview");
+  const ckResetBtn = document.getElementById("ckResetBtn");
+  const ckSaveBtn = document.getElementById("ckSaveBtn");
+  const ckQuickToggleBtn = document.getElementById("keepaliveQuickToggleBtn");
+  const ckQuickToggleLabel = document.getElementById("keepaliveQuickToggleLabel");
+  const ckQuickStatusEl = document.getElementById("keepaliveQuickStatus");
+  const ckQuickPingBtn = document.getElementById("keepaliveQuickPingBtn");
+  const ckQuickPolicyBtn = document.getElementById("keepaliveQuickPolicyBtn");
 
   let translator = t;
   let activeConvId = "";
@@ -189,10 +241,22 @@ export function createSessionsHub({
     favorites: [],
     allSelectable: [],
   };
+  let cacheKeeperState = {
+    config: {
+      ttlSec: 240,
+      pingBeforeExpirySec: 60,
+      maxConsecutivePings: 6,
+      minContextTokens: 0,
+      pingPrompt: "[AGY Keepalive] Reply OK only.",
+      enabledConversations: [],
+    },
+    sessions: {},
+  };
   let favoriteIds = [];
   let dragSourceId = null;
   let isDragging = false;
   let feedbackTimer = null;
+  let countdownTimer = null;
   const locallyReadModifiedMs = new Map();
   const knownTitleMap = new Map();
   const cleanups = [];
@@ -323,6 +387,325 @@ export function createSessionsHub({
     const [moved] = next.splice(idx, 1);
     next.splice(targetIdx, 0, moved);
     syncFavorites(next);
+  }
+
+  function getKeepaliveEntry(convId) {
+    if (!convId) return null;
+    const enabledList = Array.isArray(cacheKeeperState?.config?.enabledConversations)
+      ? cacheKeeperState.config.enabledConversations
+      : [];
+    if (!enabledList.includes(convId)) return null;
+    return (
+      cacheKeeperState?.sessions?.[convId] || {
+        enabled: true,
+        running: false,
+        anchorMs: 0,
+        ttlSec: cacheKeeperState?.config?.ttlSec || 240,
+        pingBeforeExpirySec: cacheKeeperState?.config?.pingBeforeExpirySec || 60,
+        consecutivePings: 0,
+        maxConsecutivePings: cacheKeeperState?.config?.maxConsecutivePings || 6,
+        halted: false,
+      }
+    );
+  }
+
+  function applyCacheKeeperResponse(resp) {
+    const nextState = resp?.status && typeof resp.status === "object" ? resp.status : resp;
+    if (nextState && nextState.config) {
+      cacheKeeperState = nextState;
+      onCacheKeeperChange?.(cacheKeeperState);
+      syncPolicyBadge();
+      renderAll();
+    }
+  }
+
+  async function toggleKeepalive(convId) {
+    if (!convId) return;
+    const currentlyEnabled = Boolean(getKeepaliveEntry(convId));
+    try {
+      const resp = await requestJson(apiFetch, "/api/cache-keeper/toggle", {
+        method: "POST",
+        body: JSON.stringify({ conversationId: convId, enabled: !currentlyEnabled }),
+      });
+      if (destroyed) return;
+      applyCacheKeeperResponse(resp);
+      showFeedback(
+        !currentlyEnabled
+          ? tr("sessions.keepaliveEnabledNotice", "已开启对话保温")
+          : tr("sessions.keepaliveDisabledNotice", "已关闭对话保温")
+      );
+    } catch (err) {
+      if (destroyed) return;
+      onToast?.(err?.message || tr("sessions.keepaliveSyncFailed", "保存保温设置失败"), "error");
+    }
+  }
+
+  async function pingKeepaliveNow(convId) {
+    if (!convId) return;
+    try {
+      const resp = await requestJson(apiFetch, "/api/cache-keeper/ping", {
+        method: "POST",
+        body: JSON.stringify({ conversationId: convId }),
+      });
+      if (destroyed) return;
+      applyCacheKeeperResponse(resp);
+      showFeedback(tr("sessions.keepalivePingedNotice", "已发送一次保活心跳"));
+    } catch (err) {
+      if (destroyed) return;
+      onToast?.(err?.message || tr("sessions.keepaliveSyncFailed", "保存保温设置失败"), "error");
+    }
+  }
+
+  function updatePolicyPreview() {
+    if (!ckPreviewEl) return;
+    const ttl = Math.max(120, Math.min(1800, Number(ckTtlInput?.value) || 240));
+    const lead = Math.max(15, Math.min(Math.max(15, ttl - 30), Number(ckLeadInput?.value) || 60));
+    const max = Math.max(1, Math.min(60, Number(ckMaxPingsInput?.value) || 6));
+    const idleSec = Math.max(15, ttl - lead);
+    const totalMins = Math.max(1, Math.round((idleSec * max) / 60));
+    ckPreviewEl.textContent = tr(
+      "sessions.keepalivePreview",
+      "空闲满 {idle} 触发，最多连续 {max} 次（约 {mins} 分钟）",
+      {
+        idle: formatDurationWords(idleSec),
+        max: String(max),
+        mins: String(totalMins),
+      }
+    );
+  }
+
+  function fillPolicyForm(cfg) {
+    const c = cfg || cacheKeeperState?.config || {};
+    if (ckTtlInput) ckTtlInput.value = String(c.ttlSec ?? 240);
+    if (ckLeadInput) ckLeadInput.value = String(c.pingBeforeExpirySec ?? 60);
+    if (ckMaxPingsInput) ckMaxPingsInput.value = String(c.maxConsecutivePings ?? 6);
+    if (ckMinCtxInput) ckMinCtxInput.value = String(c.minContextTokens ?? 0);
+    if (ckPromptInput) ckPromptInput.value = String(c.pingPrompt || "[AGY Keepalive] Reply OK only.");
+    updatePolicyPreview();
+  }
+
+  function syncPolicyBadge() {
+    const count = Array.isArray(cacheKeeperState?.config?.enabledConversations)
+      ? cacheKeeperState.config.enabledConversations.length
+      : 0;
+    if (ckActiveCountEl) {
+      ckActiveCountEl.textContent = String(count);
+      ckActiveCountEl.hidden = count <= 0;
+    }
+    if (ckSettingsBtn) {
+      ckSettingsBtn.classList.toggle("has-active", count > 0);
+    }
+  }
+
+  function setPolicyPopoverOpen(open) {
+    if (!ckWrap || !ckSettingsBtn || !ckPopover) return;
+    if (open) {
+      fillPolicyForm(cacheKeeperState?.config);
+    }
+    ckPopover.hidden = !open;
+    ckWrap.classList.toggle("is-open", open);
+    ckSettingsBtn.setAttribute("aria-expanded", String(open));
+  }
+
+  async function savePolicyFromForm(overrideDefaults = null) {
+    const payload = overrideDefaults || {
+      ttlSec: Number(ckTtlInput?.value) || 240,
+      pingBeforeExpirySec: Number(ckLeadInput?.value) || 60,
+      maxConsecutivePings: Number(ckMaxPingsInput?.value) || 6,
+      minContextTokens: Number(ckMinCtxInput?.value) || 0,
+      pingPrompt: String(ckPromptInput?.value || "").trim() || "[AGY Keepalive] Reply OK only.",
+    };
+    try {
+      const resp = await requestJson(apiFetch, "/api/cache-keeper/config", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (destroyed) return;
+      applyCacheKeeperResponse(resp);
+      fillPolicyForm(resp?.config || payload);
+      setPolicyPopoverOpen(false);
+      showFeedback(tr("sessions.keepaliveSavedNotice", "保温策略已保存"));
+    } catch (err) {
+      if (destroyed) return;
+      onToast?.(err?.message || tr("sessions.keepaliveSyncFailed", "保存保温设置失败"), "error");
+    }
+  }
+
+  function getRemainingMs(entry) {
+    if (!entry || !(entry.anchorMs > 0)) return 0;
+    return entry.anchorMs + (Number(entry.ttlSec) || 240) * 1000 - Date.now();
+  }
+
+  function formatBadgeLabel(entry, isRunning) {
+    if (!entry) return "";
+    if (isRunning || entry.running) {
+      return tr("sessions.keepaliveRunningTag", "运行中跳过");
+    }
+    if (entry.halted) {
+      return tr("sessions.keepaliveHaltedTag", "已熔断");
+    }
+    if (entry.anchorMs > 0) {
+      const remMs = getRemainingMs(entry);
+      if (remMs <= 0) {
+        return tr("sessions.keepaliveExpiredTag", "已过期");
+      }
+      return formatCountdown(remMs);
+    }
+    return "0:00";
+  }
+
+  function renderQuickKeepaliveBar() {
+    if (!ckQuickToggleBtn || !ckQuickStatusEl) return;
+    const hasConv = Boolean(activeConvId);
+    const entry = hasConv ? getKeepaliveEntry(activeConvId) : null;
+    const enabled = Boolean(entry);
+
+    ckQuickToggleBtn.disabled = !hasConv;
+    ckQuickToggleBtn.classList.toggle("is-active", enabled);
+    ckQuickToggleBtn.classList.toggle("is-halted", Boolean(entry?.halted));
+    ckQuickToggleBtn.setAttribute("aria-pressed", String(enabled));
+    const flameSvg = ckQuickToggleBtn.querySelector?.("svg");
+    if (flameSvg) {
+      flameSvg.setAttribute("fill", enabled ? "currentColor" : "none");
+    }
+    if (ckQuickToggleLabel) {
+      ckQuickToggleLabel.textContent = enabled
+        ? tr("sessions.keepaliveQuickOn", "续火中")
+        : tr("sessions.keepaliveQuickOff", "开启续火");
+    }
+
+    const isRunning = Boolean(
+      enabled &&
+        (entry?.running ||
+          (Array.isArray(hubData.active) &&
+            hubData.active.some((s) => s?.id === activeConvId && (s.status === "running" || !s.status))))
+    );
+
+    if (ckQuickPingBtn) {
+      ckQuickPingBtn.hidden = !enabled;
+      ckQuickPingBtn.disabled = !hasConv || isRunning;
+    }
+
+    ckQuickStatusEl.classList.remove("is-armed", "is-warning", "is-danger", "is-running");
+    if (!hasConv) {
+      ckQuickStatusEl.textContent = tr("sessions.keepaliveQuickNoConv", "暂无活动会话");
+      return;
+    }
+
+    if (!enabled) {
+      const ttl = Number(cacheKeeperState?.config?.ttlSec) || 240;
+      const lead = Number(cacheKeeperState?.config?.pingBeforeExpirySec) || 60;
+      const idleSec = Math.max(15, ttl - lead);
+      ckQuickStatusEl.textContent = tr(
+        "sessions.keepaliveQuickIdle",
+        "未开启 · 满 {idle} 空闲自动续火",
+        { idle: formatDurationWords(idleSec) }
+      );
+      return;
+    }
+
+    const count = Number(entry.consecutivePings) || 0;
+    const max =
+      Number(entry.maxConsecutivePings) || Number(cacheKeeperState?.config?.maxConsecutivePings) || 6;
+    if (isRunning) {
+      ckQuickStatusEl.classList.add("is-running");
+      ckQuickStatusEl.textContent = tr("sessions.keepaliveQuickRunning", "运行中跳过 ({count}/{max})", {
+        count: String(count),
+        max: String(max),
+      });
+      return;
+    }
+    if (entry.halted) {
+      ckQuickStatusEl.classList.add("is-danger");
+      ckQuickStatusEl.textContent = tr("sessions.keepaliveQuickHalted", "已达上限熔断 ({count}/{max})", {
+        count: String(count),
+        max: String(max),
+      });
+      return;
+    }
+
+    const remMs = getRemainingMs(entry);
+    const leadMs = (Number(entry.pingBeforeExpirySec) || 60) * 1000;
+    if (remMs <= 0) {
+      ckQuickStatusEl.classList.add("is-danger");
+      ckQuickStatusEl.textContent = tr(
+        "sessions.keepaliveQuickExpired",
+        "缓存已过期 · 待触发 ({count}/{max})",
+        { count: String(count), max: String(max) }
+      );
+    } else if (remMs <= leadMs + 15_000) {
+      ckQuickStatusEl.classList.add("is-warning");
+      ckQuickStatusEl.textContent = tr(
+        "sessions.keepaliveQuickSoon",
+        "即将续火 {rem} ({count}/{max})",
+        { rem: formatCountdown(remMs), count: String(count), max: String(max) }
+      );
+    } else {
+      ckQuickStatusEl.classList.add("is-armed");
+      ckQuickStatusEl.textContent = tr(
+        "sessions.keepaliveQuickArmed",
+        "剩余 {rem} · 已续 {count}/{max}",
+        { rem: formatCountdown(remMs), count: String(count), max: String(max) }
+      );
+    }
+  }
+
+  function appendKeepaliveActions(actions, session, isRunning) {
+    const entry = getKeepaliveEntry(session.id);
+    const enabled = Boolean(entry);
+    if (enabled) {
+      const remMs = getRemainingMs(entry);
+      const isExpired = !isRunning && !entry.running && !entry.halted && entry.anchorMs > 0 && remMs <= 0;
+      const badgeBtn = document.createElement("button");
+      badgeBtn.type = "button";
+      badgeBtn.className = `session-keepalive-badge${
+        entry.halted ? " is-halted" : isRunning || entry.running ? " is-running" : isExpired ? " is-expired" : ""
+      }`;
+      badgeBtn.dataset.ckConvId = session.id;
+      badgeBtn.textContent = formatBadgeLabel(entry, isRunning);
+      badgeBtn.title = tr(
+        "sessions.keepalivePingNowBtn",
+        "立即发送一次保活心跳并重置熔断"
+      );
+      badgeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void pingKeepaliveNow(session.id);
+      });
+      actions.appendChild(badgeBtn);
+    }
+
+    const keepBtn = document.createElement("button");
+    keepBtn.type = "button";
+    keepBtn.className = `session-action-btn session-keepalive-btn${enabled ? " is-keepalive-on" : ""}${
+      entry?.halted ? " is-halted" : ""
+    }`;
+    const keepTitle = enabled
+      ? tr("sessions.keepaliveDisableBtn", "关闭对话保温")
+      : tr("sessions.keepaliveEnableBtn", "开启对话 KV-Cache 保温");
+    keepBtn.title = keepTitle;
+    keepBtn.setAttribute("aria-label", keepTitle);
+    keepBtn.appendChild(createFlameIcon(enabled));
+    keepBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void toggleKeepalive(session.id);
+    });
+    actions.appendChild(keepBtn);
+  }
+
+  function tickKeepaliveCountdowns() {
+    if (destroyed) return;
+    renderQuickKeepaliveBar();
+    const badges = document.querySelectorAll?.(".session-keepalive-badge[data-ck-conv-id]");
+    if (!badges || badges.length === 0) return;
+    badges.forEach((el) => {
+      const id = el.dataset?.ckConvId;
+      const entry = getKeepaliveEntry(id);
+      if (!entry) return;
+      const remMs = getRemainingMs(entry);
+      const isExpired = !entry.running && !entry.halted && entry.anchorMs > 0 && remMs <= 0;
+      el.classList.toggle("is-expired", isExpired);
+      el.textContent = formatBadgeLabel(entry, entry.running);
+    });
   }
 
   async function markSessionRead(session, showNotice = false) {
@@ -457,6 +840,7 @@ export function createSessionsHub({
       e.stopPropagation();
       toggleFavorite(session.id);
     });
+    appendKeepaliveActions(actions, session, isRunning);
     actions.appendChild(starBtn);
 
     row.appendChild(dot);
@@ -527,6 +911,7 @@ export function createSessionsHub({
       toggleFavorite(session.id);
     });
 
+    appendKeepaliveActions(actions, session, session.status === "running");
     actions.appendChild(upBtn);
     actions.appendChild(downBtn);
     actions.appendChild(removeBtn);
@@ -710,6 +1095,7 @@ export function createSessionsHub({
     }
 
     renderFavoriteAddMenu(lookup);
+    renderQuickKeepaliveBar();
   }
 
   if (favoriteAddWrap && favoriteAddBtn && favoriteAddDropdown) {
@@ -737,12 +1123,111 @@ export function createSessionsHub({
     cleanups.push(() => document.removeEventListener("keydown", onDocKeyDown));
   }
 
+  if (ckWrap && ckSettingsBtn && ckPopover) {
+    const onCkBtnClick = (e) => {
+      e.stopPropagation();
+      setPolicyPopoverOpen(ckPopover.hidden);
+    };
+    const onCkCloseClick = (e) => {
+      e.stopPropagation();
+      setPolicyPopoverOpen(false);
+    };
+    const onCkDocClick = (e) => {
+      if (!ckWrap.contains(e.target) && !(ckQuickPolicyBtn && ckQuickPolicyBtn.contains(e.target))) {
+        setPolicyPopoverOpen(false);
+      }
+    };
+    const onCkDocKey = (e) => {
+      if (e.key === "Escape" && !ckPopover.hidden) {
+        setPolicyPopoverOpen(false);
+        ckSettingsBtn.focus();
+      }
+    };
+    const onCkInputChange = () => updatePolicyPreview();
+    const onCkSave = (e) => {
+      e.stopPropagation();
+      void savePolicyFromForm();
+    };
+    const onCkReset = (e) => {
+      e.stopPropagation();
+      void savePolicyFromForm({
+        ttlSec: 240,
+        pingBeforeExpirySec: 60,
+        maxConsecutivePings: 6,
+        minContextTokens: 0,
+        pingPrompt: "[AGY Keepalive] Reply OK only.",
+      });
+    };
+
+    ckSettingsBtn.addEventListener("click", onCkBtnClick);
+    ckCloseBtn?.addEventListener("click", onCkCloseClick);
+    ckSaveBtn?.addEventListener("click", onCkSave);
+    ckResetBtn?.addEventListener("click", onCkReset);
+    [ckTtlInput, ckLeadInput, ckMaxPingsInput].forEach((inp) => {
+      inp?.addEventListener("input", onCkInputChange);
+    });
+    document.addEventListener("click", onCkDocClick);
+    document.addEventListener("keydown", onCkDocKey);
+
+    cleanups.push(() => ckSettingsBtn.removeEventListener("click", onCkBtnClick));
+    cleanups.push(() => ckCloseBtn?.removeEventListener("click", onCkCloseClick));
+    cleanups.push(() => ckSaveBtn?.removeEventListener("click", onCkSave));
+    cleanups.push(() => ckResetBtn?.removeEventListener("click", onCkReset));
+    [ckTtlInput, ckLeadInput, ckMaxPingsInput].forEach((inp) => {
+      cleanups.push(() => inp?.removeEventListener("input", onCkInputChange));
+    });
+    cleanups.push(() => document.removeEventListener("click", onCkDocClick));
+    cleanups.push(() => document.removeEventListener("keydown", onCkDocKey));
+  }
+
+  if (ckQuickToggleBtn) {
+    const onQuickToggle = (e) => {
+      e.stopPropagation();
+      if (!activeConvId) return;
+      void toggleKeepalive(activeConvId);
+    };
+    ckQuickToggleBtn.addEventListener("click", onQuickToggle);
+    cleanups.push(() => ckQuickToggleBtn.removeEventListener("click", onQuickToggle));
+  }
+
+  if (ckQuickPingBtn) {
+    const onQuickPing = (e) => {
+      e.stopPropagation();
+      if (!activeConvId) return;
+      void pingKeepaliveNow(activeConvId);
+    };
+    ckQuickPingBtn.addEventListener("click", onQuickPing);
+    cleanups.push(() => ckQuickPingBtn.removeEventListener("click", onQuickPing));
+  }
+
+  if (ckQuickPolicyBtn) {
+    const onQuickPolicy = (e) => {
+      e.stopPropagation();
+      if (!ckPopover) return;
+      const nextOpen = ckPopover.hidden;
+      setPolicyPopoverOpen(nextOpen);
+      if (nextOpen) {
+        ckPopover.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+      }
+    };
+    ckQuickPolicyBtn.addEventListener("click", onQuickPolicy);
+    cleanups.push(() => ckQuickPolicyBtn.removeEventListener("click", onQuickPolicy));
+  }
+
+  countdownTimer = setInterval(tickKeepaliveCountdowns, 1000);
+  countdownTimer.unref?.();
+
+  syncPolicyBadge();
   renderAll();
 
   return {
-    update(sessionsHub, nextActiveConvId) {
+    update(sessionsHub, nextActiveConvId, nextCacheKeeper) {
       if (typeof nextActiveConvId === "string") {
         activeConvId = nextActiveConvId;
+      }
+      if (nextCacheKeeper && typeof nextCacheKeeper === "object" && nextCacheKeeper.config) {
+        cacheKeeperState = nextCacheKeeper;
+        syncPolicyBadge();
       }
       if (sessionsHub && typeof sessionsHub === "object") {
         hubData = {
@@ -779,6 +1264,7 @@ export function createSessionsHub({
     },
     setTranslator(nextT) {
       translator = nextT;
+      updatePolicyPreview();
       renderAll();
     },
     destroy() {
@@ -786,6 +1272,10 @@ export function createSessionsHub({
       if (feedbackTimer) {
         clearTimeout(feedbackTimer);
         feedbackTimer = null;
+      }
+      if (countdownTimer) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
       }
       cleanups.forEach((fn) => fn());
       cleanups.length = 0;

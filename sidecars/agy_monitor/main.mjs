@@ -90,6 +90,7 @@ import {
   queryTelemetrySnapshot,
 } from './backend/telemetry.mjs';
 import { createMemoryManager } from './backend/memory_manager.mjs';
+import { createCacheKeeper } from './backend/cache_keeper.mjs';
 import {
   createQuotaClient,
   inspectOfficialStatusLine,
@@ -392,7 +393,13 @@ function deriveMarkdownTitle(content, filename) {
   return base.replace(/\.(md|markdown)$/i, '').trim().slice(0, 80) || '自定义规则';
 }
 
-function buildCombinedEtag(telemetryEtag, sessionsHub, activeConvId = '', sessionProgress = null) {
+function buildCombinedEtag(
+  telemetryEtag,
+  sessionsHub,
+  activeConvId = '',
+  sessionProgress = null,
+  cacheKeeperSig = '',
+) {
   const spSig = Array.isArray(sessionProgress)
     ? sessionProgress.map((s) => `${s.id}:${s.status}:${s.progress}:${s.content}`).join('|')
     : '';
@@ -405,6 +412,7 @@ function buildCombinedEtag(telemetryEtag, sessionsHub, activeConvId = '', sessio
     r: (sessionsHub?.recent || []).slice(0, 8).map((s) => `${s.id}:${s.status}:${s.modifiedMs}`),
     f: (sessionsHub?.favorites || []).map((s) => `${s.id}:${s.title}`),
     sp: spSig,
+    ck: cacheKeeperSig || '',
   });
   return crypto.createHash('sha1').update(digestSeed).digest('hex').slice(0, 14);
 }
@@ -1083,6 +1091,7 @@ export function createMonitorHandlers({
   accountDriver = null,
   memoryManager = null,
   memoryDriver = null,
+  cacheKeeper = null,
   getWorkerPid = null,
   shrinkWorkerMemory = null,
   hudInjectorModule = hudInjectorMod,
@@ -1154,6 +1163,31 @@ export function createMonitorHandlers({
       driver: memoryDriver,
     });
   const masterySummarizer = createMasterySummarizer(resolvedPaths, store);
+  const keeper =
+    cacheKeeper ||
+    createCacheKeeper({
+      store,
+      sidecarBridge,
+      getSessionsHub: () => querySessionsHub(resolvedPaths.summariesDbPath, store, {}),
+      getLatestModelAtMap: (convIds) => {
+        const rows = queryBatchConvHudMetrics(
+          resolvedPaths.cacheDbPath,
+          (convIds || []).map((id) => ({ id })),
+        );
+        const map = new Map();
+        for (const r of rows || []) {
+          if (r?.id && r.latestModelAtMs > 0) {
+            map.set(r.id, r.latestModelAtMs);
+          }
+        }
+        return map;
+      },
+      getContextTokens: (convId) => {
+        const res = queryBatchConvHudMetrics(resolvedPaths.cacheDbPath, [{ id: convId }]);
+        return res?.[0]?.totalUsed ?? 0;
+      },
+      triggerRescan,
+    });
   const consoleViewports = new Map();
   let lastViewportDiskSig = '';
   let lastViewportDiskWriteMs = 0;
@@ -1438,7 +1472,15 @@ export function createMonitorHandlers({
         : telemetry.tokenUsage?.models || [];
     const availableModels = await listKnownModels(resolvedPaths, observedModels);
 
-    const etag = buildCombinedEtag(telemetry.etag, sessionsHub, telemetry.activeConvId, sessionProgress);
+    await keeper.loadConfig().catch(() => {});
+    const cacheKeeperSig = keeper.getEtagSummary();
+    const etag = buildCombinedEtag(
+      telemetry.etag,
+      sessionsHub,
+      telemetry.activeConvId,
+      sessionProgress,
+      cacheKeeperSig,
+    );
 
     if (data.etag && String(data.etag) === etag) {
       return { unchanged: true, etag };
@@ -1458,6 +1500,7 @@ export function createMonitorHandlers({
       sessionsHub,
       sessionProgress,
       runtimeTelemetry: telemetry.runtimeTelemetry,
+      cacheKeeper: keeper.getStatus(sessionsHub),
       quotaQueryEnabled,
       liteMode,
       quota: quotaQueryEnabled ? (hud.getQuotaSnapshot?.() || null) : null,
@@ -2330,6 +2373,7 @@ export function createMonitorHandlers({
       store.getSessionsMeta(),
       masterySummarizer.getCache(),
       store.getPublicMasteryConfig(),
+      keeper.loadConfig().catch(() => {}),
     ]);
     const snapshot = await buildMasterySnapshot(resolvedPaths, sessionsHub, {
       selectedSessionId: requestedSessionId,
@@ -2343,6 +2387,7 @@ export function createMonitorHandlers({
       ok: true,
       ...snapshot,
       config: publicCfg,
+      cacheKeeper: keeper.getStatus(sessionsHub),
     };
   });
 
@@ -3471,6 +3516,53 @@ export function createMonitorHandlers({
     }
   });
 
+  // ---- Minimalist Per-Conversation KV-Cache Keeper ----
+  register('GET', '/api/cache-keeper/status', async () => {
+    try {
+      await keeper.loadConfig().catch(() => {});
+      const hub = await querySessionsHub(resolvedPaths.summariesDbPath, store, {}).catch(() => null);
+      return { ok: true, ...keeper.getStatus(hub) };
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
+  register('POST', '/api/cache-keeper/toggle', async (data = {}) => {
+    try {
+      const result = await keeper.toggleConversation(data.conversationId, data.enabled);
+      if (!result.ok) {
+        return errorResponse(ResponseCtor, result.status || 400, result.error || '切换对话保温失败');
+      }
+      return result;
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
+  register('POST', '/api/cache-keeper/config', async (data = {}) => {
+    try {
+      const result = await keeper.updateConfig(data);
+      if (!result.ok) {
+        return errorResponse(ResponseCtor, result.status || 400, result.error || '保存保温策略失败');
+      }
+      return result;
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
+  register('POST', '/api/cache-keeper/ping', async (data = {}) => {
+    try {
+      const result = await keeper.pingNow(data.conversationId);
+      if (!result.ok) {
+        return errorResponse(ResponseCtor, result.status || 400, result.error || '手动保温失败');
+      }
+      return result;
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
   // Mount optional pluggable extensions (each isolated in extensions/<name>/)
   if (process.env.AGY_DISABLE_EXTENSIONS !== '1' && process.env.AGY_DISABLE_EXTENSIONS !== 'true') {
     for (const ext of installedExtensions) {
@@ -3728,6 +3820,30 @@ export async function startSidecarServer({
     }),
   });
 
+  const sharedCacheKeeper = createCacheKeeper({
+    store: storage,
+    sidecarBridge: sidecarBridgeObj,
+    getSessionsHub: () => querySessionsHub(paths.summariesDbPath, storage, {}),
+    getLatestModelAtMap: (convIds) => {
+      const rows = queryBatchConvHudMetrics(
+        paths.cacheDbPath,
+        (convIds || []).map((id) => ({ id })),
+      );
+      const map = new Map();
+      for (const r of rows || []) {
+        if (r?.id && r.latestModelAtMs > 0) {
+          map.set(r.id, r.latestModelAtMs);
+        }
+      }
+      return map;
+    },
+    getContextTokens: (convId) => {
+      const res = queryBatchConvHudMetrics(paths.cacheDbPath, [{ id: convId }]);
+      return res?.[0]?.totalUsed ?? 0;
+    },
+    triggerRescan: () => worker.rescan(),
+  });
+
   const routes = createMonitorHandlers({
     paths,
     storage,
@@ -3739,6 +3855,7 @@ export async function startSidecarServer({
     quotaClient: sharedQuotaClient,
     accountManager: sharedAccountManager,
     memoryManager: sharedMemoryManager,
+    cacheKeeper: sharedCacheKeeper,
     getWorkerPid: () => worker.getPid?.() || 0,
     shrinkWorkerMemory: () => worker.shrinkMemory?.(),
   });
@@ -3946,16 +4063,25 @@ export async function startSidecarServer({
     if (becameLeader) {
       sharedAccountManager.startLifecycleWatcher({ intervalMs: 5000 });
       sharedMemoryManager.startAutoGuard();
+      sharedCacheKeeper.setLeader(true);
       void runLeaderStartupSync();
     } else {
       sharedAccountManager.stopLifecycleWatcher();
       sharedMemoryManager.stopAutoGuard();
+      sharedCacheKeeper.stop();
+      sharedCacheKeeper.setLeader(false);
       void storage
         .getThemes()
         .then((themes) => cdpBridge.sync(themes, { antiBanBlockHostInject: true }))
         .catch(() => {});
     }
   };
+
+  if (!skipWorker) {
+    sharedCacheKeeper.start({
+      leader: startupHostEnv.hasWindowsHost ? leaderLease.isLeader() : true,
+    });
+  }
 
   if (!skipWorker && startupHostEnv.hasWindowsHost) {
     if (leaderLease.isLeader()) {
@@ -3984,6 +4110,7 @@ export async function startSidecarServer({
       clearTimeout(activeViewTimer);
       sharedAccountManager.stopLifecycleWatcher();
       sharedMemoryManager.stopAutoGuard();
+      sharedCacheKeeper.stop();
       if (companionWatchdogTimer) {
         clearInterval(companionWatchdogTimer);
         companionWatchdogTimer = null;
@@ -4048,9 +4175,23 @@ export async function startSidecarServer({
   };
 }
 
-const isEntrypoint =
-  typeof process.argv[1] === 'string' &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+function isSameEntrypoint(argvPath, modulePath) {
+  if (typeof argvPath !== 'string' || !argvPath) return false;
+  try {
+    const resolvedArgv = fsSync.realpathSync(path.resolve(argvPath));
+    const resolvedSelf = fsSync.realpathSync(modulePath);
+    return process.platform === 'win32'
+      ? resolvedArgv.toLowerCase() === resolvedSelf.toLowerCase()
+      : resolvedArgv === resolvedSelf;
+  } catch {
+    const fallbackArgv = path.resolve(argvPath);
+    return process.platform === 'win32'
+      ? fallbackArgv.toLowerCase() === modulePath.toLowerCase()
+      : fallbackArgv === modulePath;
+  }
+}
+
+const isEntrypoint = isSameEntrypoint(process.argv[1], __filename);
 
 if (isEntrypoint) {
   await startSidecarServer();

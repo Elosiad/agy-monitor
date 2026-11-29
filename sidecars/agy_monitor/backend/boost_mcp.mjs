@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolvePaths } from './paths.mjs';
 import {
   inspectAuditTelemetry,
@@ -481,7 +481,24 @@ async function runStdioServer() {
   });
 }
 
-const isEntrypoint = Boolean(process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href);
+function isSameEntrypoint(argvPath, moduleUrl) {
+  if (typeof argvPath !== 'string' || !argvPath) return false;
+  const modulePath = fileURLToPath(moduleUrl);
+  try {
+    const resolvedArgv = fs.realpathSync(path.resolve(argvPath));
+    const resolvedSelf = fs.realpathSync(modulePath);
+    return process.platform === 'win32'
+      ? resolvedArgv.toLowerCase() === resolvedSelf.toLowerCase()
+      : resolvedArgv === resolvedSelf;
+  } catch {
+    const fallbackArgv = path.resolve(argvPath);
+    return process.platform === 'win32'
+      ? fallbackArgv.toLowerCase() === modulePath.toLowerCase()
+      : fallbackArgv === modulePath;
+  }
+}
+
+const isEntrypoint = isSameEntrypoint(process.argv[1], import.meta.url);
 if (isEntrypoint) {
   runStdioServer().catch((err) => {
     process.stderr.write(`[boost_mcp] fatal: ${err?.message || err}\n`);

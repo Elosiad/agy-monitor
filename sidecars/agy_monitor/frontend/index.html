@@ -280,6 +280,46 @@
             </div>
 
             <div class="inline-feedback" id="promptImportStatus" role="alert" hidden></div>
+
+            <!-- 当前会话 KV-Cache 续火主控行 -->
+            <div class="keepalive-bar-row" id="keepaliveQuickRow" aria-label="当前会话缓存续火" data-i18n-aria="sessions.keepaliveRowAria">
+              <span class="prompt-row-label" data-i18n="sessions.keepaliveRowLabel">当前会话续火</span>
+              <div class="keepalive-row-controls">
+                <button
+                  class="keepalive-primary-toggle"
+                  id="keepaliveQuickToggleBtn"
+                  type="button"
+                  aria-pressed="false"
+                  title="为当前聚焦会话开启或关闭 KV-Cache 自动续火"
+                  data-i18n-title="sessions.keepaliveQuickToggleTitle"
+                >
+                  <svg class="keepalive-flame-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8.7 1.8c.2 1.6 1.5 2.5 2.3 3.7.8 1.2 1.1 2.7.5 4.2a4.3 4.3 0 0 1-7.9.4c-.7-1.4-.4-3 .5-4.3.2 1 .8 1.5 1.4 1.7-.3-1.7.7-3.8 3.2-5.7Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                  </svg>
+                  <span id="keepaliveQuickToggleLabel" data-i18n="sessions.keepaliveQuickOff">开启续火</span>
+                </button>
+                <span class="keepalive-quick-status" id="keepaliveQuickStatus" data-i18n="sessions.keepaliveQuickIdle">未开启</span>
+                <div class="keepalive-quick-actions">
+                  <button
+                    class="keepalive-mini-btn"
+                    id="keepaliveQuickPingBtn"
+                    type="button"
+                    hidden
+                    title="立即发送一次保活心跳并重置熔断"
+                    data-i18n-title="sessions.keepalivePingNowBtn"
+                    data-i18n="sessions.keepaliveQuickPingBtn"
+                  >立即续火</button>
+                  <button
+                    class="keepalive-mini-btn"
+                    id="keepaliveQuickPolicyBtn"
+                    type="button"
+                    title="对话 KV-Cache 保温策略"
+                    data-i18n-title="sessions.keepalivePolicyTitle"
+                    data-i18n="sessions.keepaliveQuickPolicyBtn"
+                  >策略</button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- 第三行：活动 / 未读 / 最近活动 / 常用会话 -->
@@ -316,7 +356,55 @@
                     <span class="session-group-title" data-i18n="sessions.recentTitle">最近活动</span>
                     <span class="session-group-count" id="recentSessionsCount">0</span>
                   </div>
-                  <span class="session-group-sub" data-i18n="sessions.recentSub">完成时间降序</span>
+                  <div class="cache-keeper-settings-wrap" id="cacheKeeperSettingsWrap">
+                    <button
+                      class="cache-keeper-settings-btn"
+                      id="cacheKeeperSettingsBtn"
+                      type="button"
+                      aria-haspopup="dialog"
+                      aria-expanded="false"
+                      title="对话保温策略设置"
+                    >
+                      <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M8.7 1.8c.2 1.6 1.5 2.5 2.3 3.7.8 1.2 1.1 2.7.5 4.2a4.3 4.3 0 0 1-7.9.4c-.7-1.4-.4-3 .5-4.3.2 1 .8 1.5 1.4 1.7-.3-1.7.7-3.8 3.2-5.7Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                      </svg>
+                      <span data-i18n="sessions.keepalivePolicyBtn">保温策略</span>
+                      <span class="cache-keeper-active-pill" id="cacheKeeperActiveCount" hidden>0</span>
+                    </button>
+                    <div class="cache-keeper-popover" id="cacheKeeperPopover" role="dialog" aria-label="对话保温策略" hidden>
+                      <div class="cache-keeper-popover-head">
+                        <span class="cache-keeper-popover-title" data-i18n="sessions.keepalivePolicyTitle">对话 KV-Cache 保温策略</span>
+                        <button class="cache-keeper-close-btn" id="cacheKeeperCloseBtn" type="button" aria-label="关闭">×</button>
+                      </div>
+                      <div class="cache-keeper-form">
+                        <label class="cache-keeper-field">
+                          <span data-i18n="sessions.keepaliveTtlLabel">缓存 TTL (秒)</span>
+                          <input id="ckTtlSecInput" type="number" min="120" max="1800" step="30" value="240" />
+                        </label>
+                        <label class="cache-keeper-field">
+                          <span data-i18n="sessions.keepaliveLeadLabel">过期前提前触发 (秒)</span>
+                          <input id="ckLeadSecInput" type="number" min="15" max="180" step="5" value="60" />
+                        </label>
+                        <label class="cache-keeper-field">
+                          <span data-i18n="sessions.keepaliveMaxPingsLabel">最大连续保温次数</span>
+                          <input id="ckMaxPingsInput" type="number" min="1" max="60" step="1" value="6" />
+                        </label>
+                        <label class="cache-keeper-field">
+                          <span data-i18n="sessions.keepaliveMinCtxLabel">最小上下文阈值 (tok, 0=不限)</span>
+                          <input id="ckMinCtxInput" type="number" min="0" max="500000" step="5000" value="0" />
+                        </label>
+                        <label class="cache-keeper-field is-full">
+                          <span data-i18n="sessions.keepalivePromptLabel">保活指令</span>
+                          <input id="ckPromptInput" type="text" maxlength="200" value="[AGY Keepalive] Reply OK only." />
+                        </label>
+                      </div>
+                      <div class="cache-keeper-preview" id="cacheKeeperPreview"></div>
+                      <div class="cache-keeper-actions">
+                        <button class="cache-keeper-btn is-ghost" id="ckResetBtn" type="button" data-i18n="sessions.keepaliveResetBtn">恢复默认</button>
+                        <button class="cache-keeper-btn is-primary" id="ckSaveBtn" type="button" data-i18n="sessions.keepaliveSaveBtn">保存策略</button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
                 <div class="session-list" id="recentSessionsList"></div>
               </section>
